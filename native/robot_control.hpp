@@ -23,7 +23,7 @@ struct ControlResponse
 class RobotControl
 {
 public:
-  explicit RobotControl(rclcpp::Node & node);
+  explicit RobotControl(rclcpp::Node & node, bool ackermann_profile = false);
   ~RobotControl();
 
   std::optional<ControlResponse> route(

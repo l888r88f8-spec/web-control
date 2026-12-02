@@ -16,7 +16,8 @@ TfTree::TfTree(rclcpp::Node & node)
   topic_(node.declare_parameter<std::string>("tf_topic", "/tf")),
   static_topic_(node.declare_parameter<std::string>("tf_static_topic", "/tf_static")),
   limit_(std::max<std::int64_t>(1, node.declare_parameter("tf_cache_size", 4096))),
-  stale_timeout_(node.declare_parameter("tf_stale_timeout_sec", 2.0))
+  stale_timeout_(node.declare_parameter("tf_stale_timeout_sec", 2.0)),
+  transforms_(node.get_clock())
 {
   if (!topic_.empty()) {
     dynamic_subscription_ = node_.create_subscription<TFMessage>(
@@ -48,11 +49,24 @@ void TfTree::receive(const TFMessage & message, bool static_transform)
     }
     const auto order = previous == edges_.end() ? ++sequence_ : previous->second.order;
     auto parent = transform.header.frame_id;
+    if (!parent.empty() && !child.empty() && parent != child) {
+      transforms_.setTransform(transform, "web_control", static_transform);
+    }
     if (parent.empty() && child.empty()) {
       parent = "?";
     }
     edges_.insert_or_assign(key, Edge{std::move(parent), child, static_transform,
         transform.header.stamp.sec + transform.header.stamp.nanosec * 1e-9, now, order});
+  }
+}
+
+std::optional<geometry_msgs::msg::TransformStamped> TfTree::lookup_transform(
+  const std::string & target, const std::string & source) const
+{
+  try {
+    return transforms_.lookupTransform(target, source, tf2::TimePointZero);
+  } catch (const tf2::TransformException &) {
+    return std::nullopt;
   }
 }
 

@@ -1456,10 +1456,10 @@ class WebControlNode(Node):
         self.declare_parameter("host", "0.0.0.0")
         self.declare_parameter("port", 8080)
         self.declare_parameter("map_frame", "map")
-        self.declare_parameter("global_map_topic", "/lio_sam/localization/global_map")
-        self.declare_parameter("local_map_topic", "/lio_sam/localization/local_map")
+        self.declare_parameter("global_map_topic", "/localization/global_map")
+        self.declare_parameter("local_map_topic", "/localization/local_map")
         self.declare_parameter(
-            "current_lidar_topic", "/lio_sam/localization/current_lidar"
+            "current_lidar_topic", "/localization/current_lidar"
         )
         self.declare_parameter("mapcloud_topic", "mapcloud")
         self.declare_parameter("mapground_topic", "mapground")
@@ -1469,7 +1469,7 @@ class WebControlNode(Node):
         self.declare_parameter(
             "grid_terrain_topic", "/grid_global_planner/terrain"
         )
-        self.declare_parameter("odom_topic", "/lio_sam/localization/odometry")
+        self.declare_parameter("odom_topic", "/localization/odometry")
         self.declare_parameter("mapping_global_map_topic", "/lio_sam/mapping/map_global")
         self.declare_parameter("mapping_ground_topic", "/lio_sam/mapping/ground_cloud_global")
         self.declare_parameter("mapping_path_topic", "/lio_sam/mapping/path")
@@ -1485,7 +1485,7 @@ class WebControlNode(Node):
         # runtime, so p2p_move_base_localization.yaml stays the only source of
         # truth. Empty service name or a zero refresh disables the overlay.
         self.declare_parameter(
-            "perception_window_service", "/shared_cloud_preprocessor/get_parameters"
+            "perception_window_service", "/local_planner/get_parameters"
         )
         self.declare_parameter("perception_window_refresh_sec", 5.0)
         self.declare_parameter("save_map_service", "/lio_sam/save_map_options")

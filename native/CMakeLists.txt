@@ -13,7 +13,9 @@ find_package(rcl_interfaces REQUIRED)
 find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_transport REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(yaml-cpp REQUIRED)
@@ -40,7 +42,8 @@ target_compile_definitions(web_control_cpp PRIVATE
   WEB_CONTROL_STATIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../static")
 target_link_libraries(web_control_cpp PRIVATE
   web_control_terrain web_control_services Boost::system ament_index_cpp::ament_index_cpp
-  ${lio_sam_hesai_TARGETS} ${rcl_interfaces_TARGETS} ${tf2_msgs_TARGETS})
+  ${lio_sam_hesai_TARGETS} ${rcl_interfaces_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS}
+  tf2_ros::tf2_ros)
 
 include(CTest)
 if(BUILD_TESTING)

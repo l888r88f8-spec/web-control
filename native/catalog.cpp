@@ -34,7 +34,7 @@ namespace fs = std::filesystem;
 using nlohmann::json;
 
 constexpr std::array layers{
-  "current_lidar", "global_map", "grid_terrain", "local_map", "mapcloud", "mapground", "obstacles"};
+  "current_lidar", "global_map", "gpu_ground", "grid_terrain", "local_map", "mapcloud", "mapground", "obstacles"};
 constexpr std::array roles{"throttle", "steering"};
 
 class ApiError : public std::runtime_error
@@ -358,6 +358,13 @@ json public_entry(const MapEntry & entry)
 void resolve_mode(MapSelection & selection)
 {
   const auto & entry = *selection.entry;
+  if (selection.localization_global_only) {
+    selection.effective_mode = "global";
+    selection.auto_relocalization_available = false;
+    selection.effective_auto_relocalization = false;
+    selection.auto_relocalization_message = "Use Initial Pose to initialize FAST-LIO2";
+    return;
+  }
   if (selection.mode == "tiled" && !entry.tiled_path) {
     const auto detail = entry.warning.empty() ? "no usable tiled map" : entry.warning;
     selection.mode_message =
@@ -366,8 +373,9 @@ void resolve_mode(MapSelection & selection)
   } else {
     selection.effective_mode = selection.mode == "global" || !entry.tiled_path ? "global" : "tiled";
   }
+  selection.auto_relocalization_available = entry.has_scan_context;
   selection.effective_auto_relocalization =
-    selection.requested_auto_relocalization && entry.has_scan_context;
+    selection.requested_auto_relocalization && selection.auto_relocalization_available;
   if (!entry.has_scan_context) {
     selection.auto_relocalization_message =
       "selected map has no sc_db.bin; automatic relocalization is unavailable";
@@ -384,7 +392,8 @@ json public_selection(const MapSelection & selection)
     {"mode_valid", selection.effective_mode.has_value()},
     {"mode_message", null_if_empty(selection.mode_message)},
     {"auto_relocalization", selection.requested_auto_relocalization},
-    {"auto_relocalization_available", selection.entry && selection.entry->has_scan_context},
+    {"auto_relocalization_available", selection.auto_relocalization_available},
+    {"localization_global_only", selection.localization_global_only},
     {"effective_auto_relocalization", selection.effective_auto_relocalization},
     {"auto_relocalization_message", null_if_empty(selection.auto_relocalization_message)}};
 }
@@ -1057,6 +1066,7 @@ private:
       // Older or invalid configurations use the default loading mode.
     }
     result.requested_auto_relocalization = saved_bool(field(saved, "auto_relocalization"));
+    result.localization_global_only = config_.localization_global_only;
     try {
       result.name = map_name(field(saved, "name"));
     } catch (const std::invalid_argument &) {
@@ -1139,9 +1149,8 @@ private:
     if (!result.effective_mode) {
       throw std::invalid_argument(result.mode_message);
     }
-    if (has_auto && result.requested_auto_relocalization && !result.entry->has_scan_context) {
-      throw std::invalid_argument(
-        "automatic relocalization is unavailable: selected map has no sc_db.bin");
+    if (has_auto && result.requested_auto_relocalization && !result.auto_relocalization_available) {
+      throw std::invalid_argument(result.auto_relocalization_message);
     }
 
     const bool localization = is_managed_running("localization");

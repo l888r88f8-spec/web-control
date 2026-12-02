@@ -148,6 +148,7 @@
                   <option value="localization">Localization</option>
                   <option value="navigation">Navigation</option>
                   <option value="mapping">Mapping</option>
+                  <option value="exploration">Exploration</option>
                   <option value="diagnostics">话题与运动日志</option>
                 </select>
                 <label for="savedLogSession" class="saved-log-field">Run</label>
@@ -203,6 +204,15 @@
           </div>
         </header>
 
+        <div class="map-mode-picker">
+          <label for="vehicleSelect">当前车辆</label>
+          <select id="vehicleSelect" disabled aria-describedby="vehicleStatus">
+            <option value="diff_drive">双轮差速车</option>
+            <option value="ackermann">阿克曼车</option>
+          </select>
+        </div>
+        <p id="vehicleStatus" class="map-note" role="status" aria-live="polite" hidden></p>
+
         <div class="panel-views">
         <div id="navigationSidebar" class="panel-view active" data-panel="navigation">
         <section>
@@ -256,7 +266,17 @@
             <span class="rate-chip" data-diagnostics-chip="lidar">Lidar --</span>
           </div>
           <p id="navigationTopicLoggingState" class="topic-logging-state" data-topic-logging-state role="status" aria-live="polite" hidden></p>
-          <div id="navigationReady" class="readiness waiting">waiting for relocalization</div>
+          <div id="navigationReady" class="readiness waiting" role="status">等待定位</div>
+          <details id="plannerReadinessDetails" class="planner-details" hidden>
+            <summary>规划器状态详情</summary>
+            <div id="plannerReadinessDetail"></div>
+          </details>
+          <p id="plannerResult" class="planner-result" role="status">暂无规划结果</p>
+          <time id="plannerResultTime" class="planner-result-time" hidden></time>
+          <details id="plannerResultDetails" class="planner-details" hidden>
+            <summary>规划结果详情</summary>
+            <div id="plannerResultDetail"></div>
+          </details>
           <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
         </section>
 
@@ -359,6 +379,7 @@
           <label><input type="checkbox" data-layer="mapground" checked> ground map</label>
           <label><input type="checkbox" data-layer="obstacles" checked> obstacles</label>
           <label><input type="checkbox" data-layer="grid_terrain" checked> grid terrain</label>
+          <label><input type="checkbox" data-layer="gpu_ground"> local ground</label>
           <label><input type="checkbox" id="perceptionWindowLayer" checked> perception window <span id="perceptionWindowSize" class="layer-note"></span></label>
           <label><input type="checkbox" id="pathLayer" checked> planning paths</label>
           <label><input type="checkbox" id="trajectoryLayer" checked> best trajectory</label>
@@ -385,6 +406,7 @@
             <button class="start-log" data-managed-target="imu" type="button" aria-pressed="false">Start IMU</button>
             <button class="start-log" data-managed-target="lidar" type="button" aria-pressed="false">Start Lidar</button>
             <button id="mappingProcessToggle" class="start-log" data-managed-target="mapping" type="button" aria-pressed="false">Start Mapping</button>
+            <button id="explorationProcessToggle" class="start-log" data-managed-target="exploration" type="button" aria-pressed="false">Start Exploration</button>
             <button id="mappingTopicLoggingToggle" class="start-log topic-logging-toggle" data-topic-logging-toggle type="button" aria-pressed="false" disabled>开始记录话题</button>
             <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
           </div>
@@ -409,6 +431,13 @@
                 <span id="mappingLogState" data-log-state="mapping" class="pill waiting">disabled</span>
               </div>
               <pre id="mappingLogs" data-log-output="mapping"></pre>
+            </article>
+            <article class="terminal">
+              <div class="terminal-header">
+                <span>Exploration</span>
+                <span id="explorationLogState" data-log-state="exploration" class="pill waiting">disabled</span>
+              </div>
+              <pre id="explorationLogs" data-log-output="exploration"></pre>
             </article>
           </div>
           </div>
@@ -475,11 +504,28 @@
           </dl>
         </section>
 
+        <section class="compact-card">
+          <h2>Exploration</h2>
+          <p id="explorationStatus" class="result" role="status" aria-live="polite">未启动</p>
+          <dl class="metrics">
+            <dt>wp x</dt><dd id="explorationWpX">--</dd>
+            <dt>wp y</dt><dd id="explorationWpY">--</dd>
+            <dt>wp z</dt><dd id="explorationWpZ">--</dd>
+          </dl>
+        </section>
+
         <section>
           <h2>Mapping Layers</h2>
           <label><input type="checkbox" data-mapping-layer="global_map" checked> mapping global map</label>
           <label><input type="checkbox" data-mapping-layer="ground" checked> mapping ground</label>
+          <label><input type="checkbox" data-mapping-layer="frontier" checked> exploration frontiers</label>
+          <label><input type="checkbox" data-mapping-layer="obstacles" checked> exploration obstacles</label>
+          <label><input type="checkbox" data-mapping-layer="terrain"> terrain map</label>
+          <label><input type="checkbox" data-mapping-layer="gpu_ground"> local ground</label>
           <label><input type="checkbox" id="mappingPathLayer" checked> mapping path</label>
+          <label><input type="checkbox" id="explorationPathsLayer" checked> exploration paths</label>
+          <label><input type="checkbox" id="explorationTrajectoryLayer" checked> best trajectory</label>
+          <label><input type="checkbox" id="explorationWaypointLayer" checked> exploration waypoint</label>
           <label><input type="checkbox" id="mappingVehicleLayer" checked> mapping pose</label>
         </section>
 
@@ -511,7 +557,6 @@
         <label for="saveMapName">Map folder name</label>
         <input id="saveMapName" name="name" type="text" value="hesai_clean" autocomplete="off" required>
         <p id="saveMapOutput" class="recording-path"></p>
-        <label class="save-map-option"><input id="saveMapGround" type="checkbox" checked> Save ground map (GroundMap.pcd)</label>
         <label class="save-map-option"><input id="saveMapTiled" type="checkbox" checked> Save tiled map</label>
         <p class="save-map-hint">Parent must exist and be writable. The map folder is created or overwritten.</p>
         <div class="save-map-dialog-actions">

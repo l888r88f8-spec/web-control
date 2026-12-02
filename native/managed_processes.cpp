@@ -943,7 +943,8 @@ Json ManagedProcesses::start(const std::string & name)
     throw std::runtime_error("managed processes are shutting down");
   }
   const auto arguments =
-    impl_->hooks.map_arguments && (name == "localization" || name == "navigation") ?
+    impl_->hooks.map_arguments && (name == "localization" || name == "navigation" ||
+      name == "mapping" || name == "exploration") ?
     impl_->hooks.map_arguments(name) : ManagedLaunchArguments{};
   const auto command = launch_command(impl_->config.launches.at(name), arguments);
   Json persist_error;

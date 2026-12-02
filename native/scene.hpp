@@ -9,20 +9,25 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "http_server.hpp"
 
 namespace web_control
 {
+class TfTree;
+
 class Scene
 {
 public:
-  explicit Scene(rclcpp::Node & node);
+  Scene(rclcpp::Node & node, const TfTree & tf);
   const rclcpp::CallbackGroup::SharedPtr & cloud_group() const {return cloud_group_;}
   std::optional<HttpResponse> route(const HttpRequest & request);
-  nlohmann::json state(bool mapping) const;
+  nlohmann::json state(bool mapping, const std::string & planner = "") const;
   void clear(const std::string & target);
 
 private:
@@ -100,15 +105,42 @@ private:
   void notify_watchers(const std::vector<Key> & changed);
 
   rclcpp::Node & node_;
+  const TfTree & tf_;
   rclcpp::CallbackGroup::SharedPtr cloud_group_;
   std::string epoch_;
   std::string map_frame_;
+  std::string base_frame_;
+  std::string mapping_base_frame_;
   std::string trajectory_;
   std::string probe_trajectory_;
   double stale_timeout_;
   double demand_ttl_;
   double idle_timeout_;
   mutable std::mutex mutex_;
+  struct PlannerHeartbeat
+  {
+    Clock::time_point received;
+    bool ready = false;
+    nlohmann::json readiness;
+    nlohmann::json result;
+  };
+  std::map<std::string, PlannerHeartbeat> planner_heartbeats_;
+  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr planner_subscription_;
+  struct WaypointState
+  {
+    bool valid = false;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    std::string frame_id;
+    double stamp = 0.0;
+  };
+  WaypointState exploration_waypoint_;
+  bool exploration_finished_ = false;
+  bool exploration_finish_received_ = false;
+  double exploration_finish_stamp_ = 0.0;
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr waypoint_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr exploration_finish_subscription_;
   std::map<Key, Resource> resources_;
   std::uint64_t metadata_sequence_ = 0;
   std::mutex watchers_mutex_;

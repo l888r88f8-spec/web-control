@@ -199,6 +199,15 @@ fs::path default_record_path()
   return home && *home ? fs::path(home) / ".config/web_control/paused_navigation.json" : fs::path{};
 }
 
+fs::path navigation_record_path(rclcpp::Node & node, bool ackermann_profile)
+{
+  const fs::path path = parameter(node, "navigation_record_path", default_record_path().string());
+  if (ackermann_profile && !path.empty()) {
+    return path.parent_path() / (path.stem().string() + "_ackermann" + path.extension().string());
+  }
+  return path;
+}
+
 Record read_record(const Json & json)
 {
   const auto state = json.at("phase").get<std::string>();
@@ -435,10 +444,10 @@ private:
 class RobotControl::Impl
 {
 public:
-  explicit Impl(rclcpp::Node & node)
+  explicit Impl(rclcpp::Node & node, bool ackermann_profile)
   : node_(node),
     map_frame_(parameter(node, "map_frame", std::string("map"))),
-    record_path_(parameter(node, "navigation_record_path", default_record_path().string())),
+    record_path_(navigation_record_path(node, ackermann_profile)),
     stale_timeout_(parameter(node, "stale_timeout_sec", 2.0)),
     viewer_timeout_(parameter(node, "viewer_timeout_sec", 10.0)),
     teleop_(node)
@@ -1113,8 +1122,8 @@ private:
   bool closed_ = false;
 };
 
-RobotControl::RobotControl(rclcpp::Node & node)
-: impl_(std::make_unique<Impl>(node))
+RobotControl::RobotControl(rclcpp::Node & node, bool ackermann_profile)
+: impl_(std::make_unique<Impl>(node, ackermann_profile))
 {
 }
 

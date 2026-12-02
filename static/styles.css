@@ -1970,6 +1970,17 @@ select {
   color: var(--warn);
 }
 
+.planner-result, .planner-result-time, .planner-details {
+  font-size: 12px;
+  margin: 5px 0;
+  overflow-wrap: anywhere;
+}
+
+.planner-details > div {
+  white-space: pre-wrap;
+  margin-top: 4px;
+}
+
 .sources {
   display: grid;
   gap: 8px;

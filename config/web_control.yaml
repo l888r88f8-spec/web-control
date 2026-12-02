@@ -3,29 +3,41 @@ web_control:
     host: "0.0.0.0"                      # HTTP listen address
     port: 8080                           # HTTP listen port
     map_frame: "map"                     # Frame used for published poses
+    base_frame: "diff_drive/base_link"              # TF frame used to position the vehicle model
+    mapping_base_frame: "diff_drive/mapping_base_link"
 
-    global_map_topic: "/lio_sam/localization/global_map"  # Localization global map (latched)
-    local_map_topic: "/lio_sam/localization/local_map"   # Localization local map
-    current_lidar_topic: "/lio_sam/localization/current_lidar"  # Localization current scan (map frame)
+    global_map_topic: "/localization/global_map"  # Localization global map (latched)
+    local_map_topic: "/localization/local_map"   # Localization local map
+    current_lidar_topic: "/localization/current_lidar"  # Localization current scan (map frame)
     mapcloud_topic: "mapcloud"                         # Navigation point cloud
     mapground_topic: "/weighted_ground"                       # Navigation ground cloud
     grid_terrain_topic: "/grid_global_planner/terrain"  # Grid planner terrain (latched MarkerArray)
-    obstacle_topic: "/aggregated_pc"                    # Live navigation obstacle cloud
-    odom_topic: "/lio_sam/localization/odometry"        # Navigation odometry
+    planner_readiness_topic: "/navigation/planner_readiness"  # Global planner readiness and latest result
+    obstacle_topic: "/local_grid/obstacle_cloud"    # Live navigation obstacle cloud (CUDA/CPU unified)
+    gpu_ground_topic: "/local_grid/ground_cloud"      # Live local grid ground debug cloud
+    odom_topic: "/localization/odometry"        # Navigation odometry
 
-    mapping_global_map_topic: "/lio_sam/mapping/map_global"          # Mapping global map
-    mapping_ground_topic: "/lio_sam/mapping/ground_cloud_global"     # Mapping ground cloud
-    mapping_path_topic: "/lio_sam/mapping/path"                      # Mapping path
-    mapping_odom_topic: "/lio_sam/mapping/odometry"                  # Mapping odometry
+    mapping_global_map_topic: "/pgo/global_map"                    # 回环修正后的地图预览
+    mapping_ground_topic: "/pgo/ground_map"                        # 保存后发布地面地图预览
+    mapping_path_topic: "/pgo/map_path"                            # 回环修正后的关键帧轨迹
+    mapping_odom_topic: "/pgo/map_odom"                            # 地图坐标系中的实时位姿
+    exploration_frontier_topic: "/uncovered_frontier_cloud"          # TARE uncovered frontier cloud
+    exploration_terrain_topic: "/terrain_map"                        # Terrain analysis traversability cloud
+    exploration_obstacle_topic: "/local_grid/obstacle_cloud"         # Live exploration obstacle cloud (CUDA/CPU unified)
+    exploration_gpu_ground_topic: "/local_grid/ground_cloud"         # Live local grid ground debug cloud
+    exploration_local_path_topic: "/local_path"                      # TARE local exploration path
+    exploration_global_path_topic: "/global_path"                    # TARE global exploration path
+    exploration_waypoint_topic: "/way_point"                         # TARE current target waypoint
+    exploration_finish_topic: "/exploration_finish"                  # TARE exploration finish flag
 
     initialpose_topic: "/initialpose"           # Initial pose output
     goal_topic: "goal_pose_3d"                  # Goal pose output
     action_status_topic: "/p2p_move_base/_action/status"  # Navigation action status
     cancel_goal_service: "/p2p_move_base/_action/cancel_goal"  # Cancel goal service
     # Perception window overlay reads perception_window_size / min_obstacle_height /
-    # marking_height from that node so the 3D box cannot drift from the launch
-    # config. Empty service name or 0 refresh disables the overlay.
-    perception_window_service: "/shared_cloud_preprocessor/get_parameters"
+    # marking_height from local_planner so the 3D box matches the shared config.
+    # Empty service name or 0 refresh disables the overlay.
+    perception_window_service: "/local_planner/get_parameters"
     perception_window_refresh_sec: 5.0  # Re-query interval for the window bounds (s)
     path_topics: "/global_path"  # Comma-separated nav_msgs/Path topics
     trajectory_topic: "/best_trajectory"        # Predicted local trajectory (geometry_msgs/PoseArray); empty disables
@@ -39,15 +51,19 @@ web_control:
     cloud_subscription_idle_sec: 5.0      # Release idle cloud subscriptions, keeping decoded caches (s); 0 keeps them until exit
     stale_timeout_sec: 2.0                # Source stale timeout seconds
 
-    localization_launch_package: "lio_sam_hesai"                  # Localization launch package
-    localization_launch_file: "localization_with_nonground.launch.py"  # Localization launch file
-    localization_launch_args: ""                                  # Extra localization launch args
+    localization_launch_package: "localizer"
+    localization_launch_file: "hesai_localization.launch.py"
+    localization_launch_args: "robot:=diff_drive"
     navigation_launch_package: "p2p_move_base"                    # Navigation launch package
     navigation_launch_file: "p2p_move_base_navigation.launch.py" # Unified entry; planner:=original|grid is injected at start
     navigation_launch_args: ""                                    # Extra navigation launch args
-    mapping_launch_package: "lio_sam_hesai"                       # Mapping launch package
-    mapping_launch_file: "mapping.launch.py"                      # Mapping launch file
-    mapping_launch_args: ""                                       # Extra mapping launch args
+    mapping_launch_package: "pgo"
+    mapping_launch_file: "hesai_mapping.launch.py"
+    mapping_launch_args: "robot:=diff_drive use_rviz:=false"
+    save_map_service: "/pgo/save_map_options"
+    exploration_launch_package: "p2p_move_base"                   # Exploration launch package
+    exploration_launch_file: "p2p_move_base_exploration.launch.py" # Exploration launch file
+    exploration_launch_args: "use_rviz:=false"                    # Extra exploration launch args
     recording_root: "/"                                           # Absolute root for rosbag/map directory browsing and saves
     chassis_launch_package: "hunter_base"                         # Chassis launch package
     chassis_launch_file: "hunter_base.launch.py"                  # Chassis launch file
@@ -65,8 +81,8 @@ web_control:
     tf_stale_timeout_sec: 2.0            # Age after which a dynamic edge is stale
     tf_cache_size: 4096                  # Max cached TF edges before eviction
     viewer_timeout_sec: 10.0             # Viewer heartbeat timeout seconds
-    teleop_cmd_vel_topic: "/cmd_vel"           # Hunter velocity command topic
-    teleop_max_linear_speed: 1.0              # Max forward/reverse speed (m/s)
+    teleop_cmd_vel_topic: "/diff_drive/cmd_vel"           # Hunter velocity command topic
+    teleop_max_linear_speed: 1.5              # Max forward/reverse speed (m/s)
     teleop_wheelbase: 0.550                   # Hunter SE wheelbase (m)
     teleop_max_steer_angle: 0.3270520925102273 # Hunter SE max central angle (rad; 0.3839724354387525 inner)
     teleop_steering_exponent: 0.5             # Steering curve exponent
@@ -74,12 +90,12 @@ web_control:
     teleop_command_timeout: 0.4               # Watchdog timeout (s)
     teleop_publish_rate: 20.0                 # Active command publish rate (Hz)
     diagnostics_enabled: true               # IMU/odom monitoring + LiDAR publish stats/presence
-    diagnostics_imu_topic: "/imu"            # FDI IMU (sensor_msgs/Imu)
-    diagnostics_lidar_topic: "/lidar_points" # Hesai raw cloud (presence-only by default)
-    diagnostics_lidar_stats_topic: "/lidar_points/statistics" # Hesai 1 Hz publish-stats heartbeat
+    diagnostics_imu_topic: "/diff_drive/imu/data"            # FDI IMU (sensor_msgs/Imu)
+    diagnostics_lidar_topic: "/diff_drive/lidar/points" # Hesai raw cloud (presence-only by default)
+    diagnostics_lidar_stats_topic: "/diff_drive/lidar/points/statistics" # Hesai 1 Hz publish-stats heartbeat
     diagnostics_lidar_receive_enabled: false # Opt-in raw cloud receive for manual received-Hz diagnosis
     diagnostics_lidar_stats_stale_timeout_sec: 3.0 # Driver stats older than this are stale
-    diagnostics_chassis_odom_topic: "/odom1"  # Hunter chassis wheel odometry
+    diagnostics_chassis_odom_topic: "/diff_drive/odom"  # Hunter chassis wheel odometry
     diagnostics_window_sec: 5.0              # Sliding window for raw received Hz (opt-in)
     diagnostics_stale_timeout_sec: 2.0       # Topic/motion age treated as stale
     diagnostics_sample_period_sec: 1.0       # Background sample and log flush

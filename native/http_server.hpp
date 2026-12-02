@@ -21,6 +21,7 @@ struct HttpRequest
   std::string path;
   Query query;
   nlohmann::json body;
+  std::string vehicle_session;
 };
 
 struct HttpResponse
@@ -30,6 +31,7 @@ struct HttpResponse
   std::shared_ptr<const std::string> body;
   std::shared_ptr<int> descriptor;
   std::map<std::string, std::string> headers;
+  std::function<void()> on_sent;
   // Called once for the initial snapshot and then periodically for changes.
   std::function<std::string()> next_event;
   StreamSubscribe subscribe;

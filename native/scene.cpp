@@ -16,6 +16,7 @@
 
 #include "cloud_response.hpp"
 #include "terrain.hpp"
+#include "tf_tree.hpp"
 #include "wall_clock.hpp"
 
 namespace web_control
@@ -26,6 +27,23 @@ using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using sensor_msgs::msg::PointField;
+
+bool is_mapping_only_path(const std::string & layer)
+{
+  return layer == "mapping_path" ||
+         layer == "exploration_local_path" ||
+         layer == "exploration_global_path";
+}
+
+json planner_diagnostic_fields(const diagnostic_msgs::msg::DiagnosticStatus & status)
+{
+  json fields = json::object();
+  for (const auto & entry : status.values) {
+    fields[entry.key] = entry.value;
+  }
+  fields["detail"] = status.message;
+  return fields;
+}
 
 std::string trim(const std::string & text)
 {
@@ -161,30 +179,38 @@ json path_points(const std::vector<float> & points, bool project_2d = false)
 }
 }  // namespace
 
-Scene::Scene(rclcpp::Node & node)
+Scene::Scene(rclcpp::Node & node, const TfTree & tf)
 : node_(node),
+  tf_(tf),
   cloud_group_(node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false)),
   epoch_(std::to_string(std::chrono::system_clock::now().time_since_epoch().count())),
   map_frame_(parameter(node, "map_frame", std::string("map"))),
+  base_frame_(parameter(node, "base_frame", std::string("base_link"))),
+  mapping_base_frame_(parameter(node, "mapping_base_frame", base_frame_)),
   trajectory_(trim(parameter(node, "trajectory_topic", std::string("/best_trajectory")))),
   probe_trajectory_(trim(parameter(node, "probe_trajectory_topic", std::string("/best_trajectory_probe")))),
   stale_timeout_(parameter(node, "stale_timeout_sec", 2.0)),
   demand_ttl_(std::max(0.0, parameter(node, "cloud_demand_ttl_sec", 2.0))),
   idle_timeout_(parameter(node, "cloud_subscription_idle_sec", 5.0))
 {
-  add_cloud({"nav", "global_map"}, "global_map_topic", "/lio_sam/localization/global_map", true, true, true);
-  add_cloud({"nav", "local_map"}, "local_map_topic", "/lio_sam/localization/local_map", true, false, true);
-  add_cloud({"nav", "current_lidar"}, "current_lidar_topic", "/lio_sam/localization/current_lidar", false);
+  add_cloud({"nav", "global_map"}, "global_map_topic", "/localization/global_map", true, true, true);
+  add_cloud({"nav", "local_map"}, "local_map_topic", "/localization/local_map", true, false, true);
+  add_cloud({"nav", "current_lidar"}, "current_lidar_topic", "/localization/current_lidar", false);
   add_cloud({"nav", "mapcloud"}, "mapcloud_topic", "mapcloud", true, true, true);
   add_cloud({"nav", "mapground"}, "mapground_topic", "mapground", true, true, true);
-  add_cloud({"nav", "obstacles"}, "obstacle_topic", "/aggregated_pc", false);
+  add_cloud({"nav", "obstacles"}, "obstacle_topic", "/local_grid/obstacle_cloud", false);
   add_cloud({"nav", "grid_terrain"}, "grid_terrain_topic", "/grid_global_planner/terrain", true, false, true);
+  add_cloud({"nav", "gpu_ground"}, "gpu_ground_topic", "/local_grid/ground_cloud", false);
   add_cloud({"mapping", "global_map"}, "mapping_global_map_topic", "/lio_sam/mapping/map_global",
     false, false, true);
   add_cloud({"mapping", "ground"}, "mapping_ground_topic", "/lio_sam/mapping/ground_cloud_global",
     false, false, true);
+  add_cloud({"mapping", "frontier"}, "exploration_frontier_topic", "/uncovered_frontier_cloud", false);
+  add_cloud({"mapping", "terrain"}, "exploration_terrain_topic", "/terrain_map", false);
+  add_cloud({"mapping", "obstacles"}, "exploration_obstacle_topic", "/local_grid/obstacle_cloud", false);
+  add_cloud({"mapping", "gpu_ground"}, "exploration_gpu_ground_topic", "/local_grid/ground_cloud", false);
 
-  add_pose("nav", parameter(node, "odom_topic", std::string("/lio_sam/localization/odometry")));
+  add_pose("nav", parameter(node, "odom_topic", std::string("/localization/odometry")));
   add_pose("mapping", parameter(node, "mapping_odom_topic", std::string("/lio_sam/mapping/odometry")));
   for (const auto & topic : split(parameter(node, "path_topics", std::string()))) {
     if (topic != trajectory_ && topic != probe_trajectory_) {
@@ -192,12 +218,74 @@ Scene::Scene(rclcpp::Node & node)
     }
   }
   add_path("mapping_path", parameter(node, "mapping_path_topic", std::string("/lio_sam/mapping/path")), false);
+  add_path("exploration_local_path",
+    parameter(node, "exploration_local_path_topic", std::string("/local_path")), false);
+  add_path("exploration_global_path",
+    parameter(node, "exploration_global_path_topic", std::string("/global_path")), false);
   if (!trajectory_.empty()) {
     add_path(trajectory_, trajectory_, true);
   }
   if (!probe_trajectory_.empty()) {
     add_path(probe_trajectory_, probe_trajectory_, true);
   }
+  const auto exploration_qos = rclcpp::QoS(10).reliable().durability_volatile();
+  const auto waypoint_topic = trim(parameter(
+    node_, "exploration_waypoint_topic", std::string("/way_point")));
+  if (!waypoint_topic.empty()) {
+    waypoint_subscription_ = node_.create_subscription<geometry_msgs::msg::PointStamped>(
+      waypoint_topic, exploration_qos,
+      [this](geometry_msgs::msg::PointStamped::ConstSharedPtr message) {
+        const auto & p = message->point;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        exploration_waypoint_.valid = true;
+        exploration_waypoint_.x = p.x;
+        exploration_waypoint_.y = p.y;
+        exploration_waypoint_.z = p.z;
+        exploration_waypoint_.frame_id = message->header.frame_id;
+        exploration_waypoint_.stamp = wall_time();
+      });
+  }
+  const auto finish_topic = trim(parameter(
+    node_, "exploration_finish_topic", std::string("/exploration_finish")));
+  if (!finish_topic.empty()) {
+    exploration_finish_subscription_ = node_.create_subscription<std_msgs::msg::Bool>(
+      finish_topic, exploration_qos,
+      [this](std_msgs::msg::Bool::ConstSharedPtr message) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        exploration_finished_ = message->data;
+        exploration_finish_received_ = true;
+        exploration_finish_stamp_ = wall_time();
+      });
+  }
+  using DiagnosticStatus = diagnostic_msgs::msg::DiagnosticStatus;
+  planner_subscription_ = node_.create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    parameter(node, "planner_readiness_topic", std::string("/navigation/planner_readiness")),
+    rclcpp::QoS(1).reliable().durability_volatile(),
+    [this](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      const auto readiness = std::find_if(message->status.begin(), message->status.end(),
+        [](const auto & status) {
+          return status.name == "navigation/planner_readiness" &&
+                 (status.hardware_id == "grid" || status.hardware_id == "original");
+        });
+      if (readiness == message->status.end()) {
+        return;
+      }
+      PlannerHeartbeat heartbeat{Clock::now(), readiness->level == DiagnosticStatus::OK,
+        planner_diagnostic_fields(*readiness), nullptr};
+      for (const auto & status : message->status) {
+        if (status.name == "navigation/last_plan" && status.hardware_id == readiness->hardware_id) {
+          heartbeat.result = planner_diagnostic_fields(status);
+          heartbeat.result["status"] = status.level == DiagnosticStatus::OK ? "success" :
+            status.level == DiagnosticStatus::WARN ? "canceled" : "failure";
+          break;
+        }
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      planner_heartbeats_[readiness->hardware_id] = std::move(heartbeat);
+    });
   timer_ = node_.create_wall_timer(200ms, [this]() {reconcile();}, cloud_group_);
 }
 
@@ -224,12 +312,25 @@ void Scene::add_pose(const std::string & layer, const std::string & topic)
       const auto version = generation(key);
       const auto & pose = message->pose.pose;
       const auto & q = pose.orientation;
-      const auto yaw = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+      const auto yaw = [](const auto & rotation) {
+          return std::atan2(
+            2 * (rotation.w * rotation.z + rotation.x * rotation.y),
+            1 - 2 * (rotation.y * rotation.y + rotation.z * rotation.z));
+        };
       auto frame = std::make_shared<Frame>();
       frame->stamp = wall_time();
       frame->frame_id = message->header.frame_id;
       frame->pose = {{"x", pose.position.x}, {"y", pose.position.y}, {"z", pose.position.z},
-        {"qx", q.x}, {"qy", q.y}, {"qz", q.z}, {"qw", q.w}, {"yaw", yaw}, {"frame_id", frame->frame_id}};
+        {"qx", q.x}, {"qy", q.y}, {"qz", q.z}, {"qw", q.w}, {"yaw", yaw(q)}, {"frame_id", frame->frame_id}};
+      frame->pose["vehicle_pose"] = nullptr;
+      const auto & vehicle_frame = key.second == "mapping" ? mapping_base_frame_ : base_frame_;
+      if (const auto base = tf_.lookup_transform(map_frame_, vehicle_frame)) {
+        const auto & p = base->transform.translation;
+        const auto & rotation = base->transform.rotation;
+        frame->pose["vehicle_pose"] = {{"x", p.x}, {"y", p.y}, {"z", p.z},
+          {"qx", rotation.x}, {"qy", rotation.y}, {"qz", rotation.z}, {"qw", rotation.w},
+          {"yaw", yaw(rotation)}};
+      }
       publish(key, version, std::move(frame));
     });
 }
@@ -391,7 +492,9 @@ void Scene::decode_cloud(const Key & key, const PendingCloud & pending)
     {
       frame->points = cloud_points(**pointcloud);
       frame->frame_id = (*pointcloud)->header.frame_id;
-      const bool live_empty_replaces = key.second == "obstacles" || key.second == "current_lidar";
+      const bool live_empty_replaces =
+        key.second == "obstacles" || key.second == "current_lidar" ||
+        key.second == "terrain" || key.second == "gpu_ground";
       if (frame->points.empty() && !live_empty_replaces) {
         return;
       }
@@ -442,19 +545,36 @@ void Scene::clear(const std::string & target)
   std::vector<Key> changed;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (target == "navigation" || target == "selection") {
+      planner_heartbeats_.clear();
+    }
+    if (target == "mapping" || target == "exploration") {
+      exploration_waypoint_ = {};
+      exploration_finished_ = false;
+      exploration_finish_received_ = false;
+      exploration_finish_stamp_ = 0.0;
+    }
     for (auto & [key, resource] : resources_) {
       const auto & [group, layer] = key;
       const bool mapping = group == "mapping" || (group == "pose" && layer == "mapping") ||
-        (group == "path" && layer == "mapping_path");
-      const bool nav_path = group == "path" && !mapping;
+        (group == "path" && is_mapping_only_path(layer));
+      const bool exploration =
+        (group == "mapping" &&
+         (layer == "frontier" || layer == "terrain" || layer == "obstacles" ||
+          layer == "gpu_ground")) ||
+        (group == "path" &&
+         (layer == "exploration_local_path" || layer == "exploration_global_path" ||
+          (!trajectory_.empty() && layer == trajectory_)));
+      const bool nav_path = group == "path" && !is_mapping_only_path(layer);
       const bool nav_pose = group == "pose" && layer == "nav";
       const bool localization_start = group == "nav" &&
         (layer == "global_map" || layer == "current_lidar");
       const bool navigation = nav_path || (group == "nav" &&
         (layer == "mapcloud" || layer == "mapground" || layer == "obstacles" ||
-        layer == "grid_terrain"));
+        layer == "grid_terrain" || layer == "gpu_ground"));
       const bool nav = group == "nav" || nav_path || nav_pose;
       const bool clear_frame = (target == "mapping" && mapping) ||
+        (target == "exploration" && exploration) ||
         (target == "localization" && nav) ||
         (target == "navigation" && navigation) ||
         (target == "localization_start" && localization_start) ||
@@ -489,7 +609,7 @@ json Scene::summary(const Resource & resource, double now) const
     {"age", age}, {"stamp", frame->stamp}, {"frame_id", frame->frame_id}, {"count", frame->count()}};
 }
 
-json Scene::state(bool mapping) const
+json Scene::state(bool mapping, const std::string & planner) const
 {
   const auto now = wall_time();
   const std::string group = mapping ? "mapping" : "nav";
@@ -505,18 +625,76 @@ json Scene::state(bool mapping) const
   }
   if (mapping) {
     payload["path"] = summary(resources_.at({"path", "mapping_path"}), now);
+    payload["exploration_paths"] = json::object();
+    for (const auto & layer : {std::string("exploration_local_path"),
+      std::string("exploration_global_path"), trajectory_})
+    {
+      if (layer.empty()) {
+        continue;
+      }
+      const auto found_path = resources_.find({"path", layer});
+      if (found_path != resources_.end()) {
+        payload["exploration_paths"][layer] = summary(found_path->second, now);
+      }
+    }
+    payload["trajectory_topic"] = trajectory_;
+    json waypoint_json = nullptr;
+    if (exploration_waypoint_.valid) {
+      const double wp_age = std::max(0.0, now - exploration_waypoint_.stamp);
+      waypoint_json = {
+        {"status", wp_age > stale_timeout_ ? "stale" : "active"},
+        {"age", wp_age},
+        {"stamp", exploration_waypoint_.stamp},
+        {"frame_id", exploration_waypoint_.frame_id},
+        {"x", exploration_waypoint_.x},
+        {"y", exploration_waypoint_.y},
+        {"z", exploration_waypoint_.z},
+      };
+    }
+    payload["exploration"] = {
+      {"status", exploration_finished_ ? "finished" :
+        (exploration_waypoint_.valid ? "exploring" : "idle")},
+      {"finished", exploration_finished_},
+      {"finish_received", exploration_finish_received_},
+      {"waypoint", std::move(waypoint_json)},
+    };
   } else {
     payload["paths"] = json::object();
     for (const auto & [key, resource] : resources_) {
-      if (key.first == "path" && key.second != "mapping_path") {
+      if (key.first == "path" && !is_mapping_only_path(key.second)) {
         payload["paths"][key.second] = summary(resource, now);
       }
     }
-    const bool mapped = bool(resources_.at({"nav", "mapground"}).frame);
-    payload["navigation_ready"] = !odom.frame ?
-      json{{"ready", false}, {"status", "waiting_for_relocalization"}, {"message", "waiting for relocalization"}} :
-      (!mapped ? json{{"ready", false}, {"status", "waiting_for_navigation"}, {"message", "waiting for navigation"}} :
-      json{{"ready", true}, {"status", "ready"}, {"message", "ready"}});
+    auto & readiness = payload["navigation_ready"];
+    const bool localized = odom.frame && now - odom.frame->stamp <= stale_timeout_;
+    const auto found = planner_heartbeats_.find(planner);
+    const auto * heartbeat = found == planner_heartbeats_.end() ? nullptr : &found->second;
+    const auto age = heartbeat ? std::chrono::duration<double>(Clock::now() - heartbeat->received).count() : 0.0;
+    if (!heartbeat) {
+      readiness = {{"ready", false}, {"status", "waiting_for_planner"},
+        {"message", "等待规划器上线"}};
+    } else if (age > 2.0) {
+      readiness = {{"ready", false}, {"status", "planner_status_timeout"},
+        {"message", "规划器状态超时"}};
+    } else if (!heartbeat->ready) {
+      readiness = {{"ready", false}, {"status", "planner_not_ready"},
+        {"message", "规划器未就绪"}};
+    } else {
+      readiness = {{"ready", true}, {"status", "ready"}, {"message", "已就绪"}};
+    }
+    readiness["planner_status"] = readiness["status"];
+    readiness["planner_message"] = readiness["message"];
+    if (!localized) {
+      readiness["ready"] = false;
+      readiness["status"] = "waiting_for_relocalization";
+      readiness["message"] = "等待定位";
+    }
+    readiness["planner"] = planner;
+    readiness["localized"] = localized;
+    readiness["age_sec"] = heartbeat ? json(age) : json(nullptr);
+    readiness["code"] = heartbeat ? heartbeat->readiness.value("code", "") : "";
+    readiness["detail"] = heartbeat ? heartbeat->readiness.value("detail", "") : "";
+    payload["planner_result"] = heartbeat ? heartbeat->result : json(nullptr);
     payload["trajectory_topic"] = trajectory_;
     payload["probe_trajectory_topic"] = probe_trajectory_;
   }
@@ -622,7 +800,10 @@ std::vector<Scene::Key> Scene::event_keys(const Query & query) const
       throw std::invalid_argument("unknown cloud group: " + group);
     }
     const auto layers = split(query_value(query, "layers"));
-    if (layers.size() > (group == "nav" ? 7 : 2)) {
+    const auto allowed = static_cast<std::size_t>(std::count_if(
+      resources_.begin(), resources_.end(),
+      [&](const auto & entry) {return entry.first.first == group;}));
+    if (layers.size() > allowed) {
       throw std::invalid_argument("too many cloud layers requested");
     }
     for (const auto & layer : layers) {

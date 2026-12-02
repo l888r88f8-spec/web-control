@@ -91,6 +91,75 @@ def validate_routes(port, root):
     require(read_json(port, "/api/state")["map_frame"] == "map", "server failed after invalid UTF-8")
 
 
+def validate_vehicle_pose(port, process, topic_prefix):
+    import rclpy
+    from geometry_msgs.msg import TransformStamped
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from tf2_msgs.msg import TFMessage
+
+    rclpy.init()
+    node = rclpy.create_node("web_control_vehicle_pose_publisher")
+    try:
+        odom_publishers = [
+            node.create_publisher(Odometry, topic_prefix + "/" + layer, 10)
+            for layer in ("nav", "mapping")
+        ]
+        static_tf = node.create_publisher(
+            TFMessage, topic_prefix + "/tf_static",
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        dynamic_tf = node.create_publisher(TFMessage, topic_prefix + "/tf", 10)
+        wait_for(
+            lambda: all(publisher.get_subscription_count() for publisher in
+                        [*odom_publishers, static_tf, dynamic_tf]),
+            "vehicle pose subscriptions", process,
+        )
+
+        odom = Odometry()
+        odom.header.frame_id = "map"
+        odom.child_frame_id = "hesai_lidar"
+        odom.pose.pose.position.z = 1.5
+        odom.pose.pose.orientation.w = 1.0
+
+        def poses_after(previous_version=0):
+            for publisher in odom_publishers:
+                publisher.publish(odom)
+            result = read_json(port, "/api/pose")
+            poses = [result[key] for key in ("odom", "mapping_odom")]
+            return poses if all(pose["version"] > previous_version for pose in poses) else None
+
+        waiting = wait_for(poses_after, "odometry before TF", process)
+        require(all(pose["pose"].get("vehicle_pose", False) is None for pose in waiting),
+                f"vehicle pose should be null without TF: {waiting}")
+
+        map_to_odom = TransformStamped()
+        map_to_odom.header.frame_id = "map"
+        map_to_odom.child_frame_id = "odom"
+        map_to_odom.transform.translation.z = 0.5
+        map_to_odom.transform.rotation.w = 1.0
+        odom_to_base = TransformStamped()
+        odom_to_base.header.frame_id = "odom"
+        odom_to_base.header.stamp.sec = 1
+        odom_to_base.child_frame_id = "base_link"
+        odom_to_base.transform.translation.x = 4.0
+        odom_to_base.transform.translation.z = 0.25
+        odom_to_base.transform.rotation.w = 1.0
+        static_tf.publish(TFMessage(transforms=[map_to_odom]))
+        dynamic_tf.publish(TFMessage(transforms=[odom_to_base]))
+        wait_for(lambda: read_json(port, "/api/tf")["edge_count"] == 2, "vehicle TF", process)
+        version = max(pose["version"] for pose in waiting)
+        for summary in wait_for(lambda: poses_after(version), "odometry after TF", process):
+            pose = summary["pose"]
+            require(pose["z"] == 1.5, f"unexpected odometry height: {pose}")
+            vehicle = pose["vehicle_pose"]
+            require(vehicle["x"] == 4.0 and vehicle["z"] == 0.75 and vehicle["qw"] == 1.0,
+                    f"vehicle pose does not match map to base_link TF: {vehicle}")
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
 def read_event(response):
     fields = {}
     deadline = time.monotonic() + 5.0
@@ -344,6 +413,10 @@ def run(binary, stress):
             "-p", f"grid_terrain_topic:={terrain_topic}",
             "-p", f"diagnostics_imu_topic:={imu_topic}",
             "-p", f"teleop_cmd_vel_topic:={topic_prefix}/cmd_vel",
+            "-p", f"odom_topic:={topic_prefix}/nav",
+            "-p", f"mapping_odom_topic:={topic_prefix}/mapping",
+            "-p", f"tf_topic:={topic_prefix}/tf",
+            "-p", f"tf_static_topic:={topic_prefix}/tf_static",
         ]
         logfile = root / "backend.log"
         with logfile.open("wb") as output:
@@ -357,6 +430,7 @@ def run(binary, stress):
 
                 wait_for(responsive, "the local preview server", process)
                 validate_routes(port, root)
+                validate_vehicle_pose(port, process, topic_prefix)
                 validate_terrain(port, process, terrain_topic, root)
                 if stress:
                     validate_large_terrain(port, process, terrain_topic, imu_topic)

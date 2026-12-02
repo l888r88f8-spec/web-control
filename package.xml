@@ -16,6 +16,8 @@
   <depend>geometry_msgs</depend>
   <depend>keyboard_handler</depend>
   <depend>lio_sam_hesai</depend>
+  <exec_depend>pgo</exec_depend>
+  <exec_depend>localizer</exec_depend>
   <depend>nav_msgs</depend>
   <depend>nlohmann-json-dev</depend>
   <depend>rcl_interfaces</depend>
@@ -24,6 +26,7 @@
   <depend>rosbag2_transport</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2_msgs</depend>
+  <depend>tf2_ros</depend>
   <depend>visualization_msgs</depend>
   <depend>yaml-cpp</depend>
   <exec_depend>launch_ros</exec_depend>

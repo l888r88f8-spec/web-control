@@ -36,7 +36,9 @@ struct MapSelection
   std::optional<std::string> effective_mode;
   std::string mode_message;
   bool requested_auto_relocalization = true;
+  bool auto_relocalization_available = false;
   bool effective_auto_relocalization = false;
+  bool localization_global_only = false;
   std::string auto_relocalization_message;
 };
 
@@ -58,6 +60,7 @@ struct CatalogConfig
   std::filesystem::path map_root;
   std::filesystem::path recording_root = "/";
   std::filesystem::path selection_path;
+  bool localization_global_only = false;
   std::function<double()> clock;
   std::function<TopicGraph()> topics;
   std::function<bool(const std::string &)> managed_running;

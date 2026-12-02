@@ -117,6 +117,8 @@ HttpRequest to_request(const http::request<http::string_body> & request)
 {
   HttpRequest result;
   result.method.assign(request.method_string().data(), request.method_string().size());
+  const auto vehicle_session = request["X-Web-Vehicle-Session"];
+  result.vehicle_session.assign(vehicle_session.data(), vehicle_session.size());
   const std::string target(request.target().data(), request.target().size());
   const auto delimiter = target.find('?');
   const std::string_view url(target);
@@ -242,7 +244,12 @@ private:
     response_.prepare_payload();
     stream_.expires_after(5s);
     http::async_write(stream_, response_,
-      [self = shared_from_this()](beast::error_code, std::size_t) {});
+      [self = shared_from_this(), on_sent = std::move(result.on_sent)](
+        beast::error_code, std::size_t) {
+        if (on_sent) {
+          on_sent();
+        }
+      });
   }
 
   template<typename Response>

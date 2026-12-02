@@ -68,11 +68,16 @@ const LAYERS = {
   // Grid planner terrain is a triangle mesh with per-vertex colours from the
   // latched MarkerArray, not a height-coloured point cloud.
   grid_terrain: { color: 0x7ed0ff, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
+  gpu_ground: { color: 0x22c55e, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 3, opacity: 0.85, flatColor: true },
 };
 
 const MAPPING_LAYERS = {
   global_map: { color: 0x8ea4b8, points3d: [], enabled: true, object: null, lastFetch3d: 0 },
   ground: { color: 0xd9a441, points3d: [], enabled: true, object: null, lastFetch3d: 0, flatColor: true },
+  frontier: { color: 0xff6b00, points3d: [], enabled: true, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
+  obstacles: { color: 0xff0000, points3d: [], enabled: true, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
+  terrain: { color: 0x2dd4bf, points3d: [], enabled: false, object: null, lastFetch3d: 0, opacity: 0.75 },
+  gpu_ground: { color: 0x22c55e, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 3, opacity: 0.85, flatColor: true },
 };
 
 const TARGET_MARKER_COLOR = 0x0a84ff;
@@ -92,6 +97,10 @@ const state = {
   probeTrajectoryTopic: "",
   mappingOdom: null,
   mappingPath: [],
+  mappingExtraPaths: {},
+  explorationTrajectoryTopic: "/best_trajectory",
+  explorationState: null,
+  explorationWaypoint: null,
   mapSceneCleared: false,
   mapCatalog: null,
   mapError: null,
@@ -102,10 +111,14 @@ const state = {
   navigationRunning: false,
   navigationPlanner: "original",
   navigationPlannerPending: false,
+  vehicle: null,
+  vehicleSwitchPending: false,
+  vehicleSwitchError: "",
   chassisRunning: false,
   imuRunning: false,
   lidarRunning: false,
   mappingRunning: false,
+  explorationRunning: false,
   managedProcessPending: {
     chassis: null,
     imu: null,
@@ -113,6 +126,7 @@ const state = {
     localization: null,
     navigation: null,
     mapping: null,
+    exploration: null,
   },
   saveMapState: null,
   saveMapBrowsePath: "",
@@ -138,6 +152,9 @@ const state = {
   showTrajectory: true,
   showVehicle: true,
   showMappingPath: true,
+  showExplorationPaths: true,
+  showExplorationTrajectory: true,
+  showExplorationWaypoint: true,
   showMappingVehicle: true,
   showPerceptionWindow: true,
   // Mirror of the shared preprocessor's crop bounds, polled through
@@ -176,9 +193,22 @@ const markerGroup = new THREE.Group();
 const vehicleGroup = new THREE.Group();
 const mappingLayerGroup = new THREE.Group();
 const mappingPathGroup = new THREE.Group();
+const mappingExplorationPathGroup = new THREE.Group();
+const mappingWaypointGroup = new THREE.Group();
 const mappingVehicleGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
-scene.add(layerGroup, pathGroup, markerGroup, vehicleGroup, mappingLayerGroup, mappingPathGroup, mappingVehicleGroup, perceptionWindowGroup);
+scene.add(
+  layerGroup,
+  pathGroup,
+  markerGroup,
+  vehicleGroup,
+  mappingLayerGroup,
+  mappingPathGroup,
+  mappingExplorationPathGroup,
+  mappingWaypointGroup,
+  mappingVehicleGroup,
+  perceptionWindowGroup,
+);
 
 scene.add(new THREE.GridHelper(120, 60, 0x8aa0b4, 0x334155));
 const axes = new THREE.AxesHelper(4);
@@ -285,10 +315,16 @@ async function getText(url) {
   return response.text();
 }
 
+function jsonRequestHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  if (state.vehicle?.session) headers["X-Web-Vehicle-Session"] = state.vehicle.session;
+  return headers;
+}
+
 async function postJson(url, payload) {
   const response = await fetchWithTimeout(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonRequestHeaders(),
     body: JSON.stringify(payload),
   });
   const data = await response.json();
@@ -562,9 +598,10 @@ function mapViewActive() {
 // HUD stay settle-only, and reduced motion keeps the next-frame settle path.
 // resizeAll() remains the only renderer.setSize call site.
 function syncMapViewportDuringGridTransition() {
-  if (!pageTransition.active || !pageTransition.expectsGrid) return;
-  if (!mapViewActive() || glassMotionReduced()) return;
+  if (!pageTransition.active || !pageTransition.expectsGrid) return false;
+  if (!mapViewActive() || glassMotionReduced()) return false;
   resizeAll();
+  return true;
 }
 
 function render() {
@@ -572,17 +609,19 @@ function render() {
     cancelAnimationFrame(mapRenderFrame);
     mapRenderFrame = null;
   }
-  syncMapViewportDuringGridTransition();
+  if (document.hidden) return;
+  const gridMoving = syncMapViewportDuringGridTransition();
   updateCamera();
   renderer.render(scene, camera);
   if (mapViewActive()) {
     fpsMeter.markFrame();
-    mapRenderFrame = requestAnimationFrame(render);
+    if (gridMoving) mapRenderFrame = requestAnimationFrame(render);
   }
 }
 
+// Collapse changes that arrive before paint into a single draw.
 function ensureMapRenderLoop() {
-  if (mapRenderFrame === null && mapViewActive()) {
+  if (mapRenderFrame === null && mapViewActive() && !document.hidden) {
     fpsMeter.setActive(true);
     mapRenderFrame = requestAnimationFrame(render);
   }
@@ -615,11 +654,16 @@ function touchGesture() {
   return { center, distance };
 }
 
-function groundIntersection(event) {
+function setMapPickRay(event) {
   const rect = mapCanvas3d.getBoundingClientRect();
   pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
   pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(pointerNdc, camera);
+}
+
+function groundIntersection(event, height = 0) {
+  setMapPickRay(event);
+  groundPlane.constant = -height;
   const hit = new THREE.Vector3();
   return raycaster.ray.intersectPlane(groundPlane, hit) ? hit : null;
 }
@@ -629,10 +673,7 @@ function groundIntersection(event) {
 // enabled objects and keeping the nearest hit means a click works whether the
 // operator is looking at the ground map, the grid terrain, or both.
 function goalSurfaceIntersection(event) {
-  const rect = mapCanvas3d.getBoundingClientRect();
-  pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNdc, camera);
+  setMapPickRay(event);
   const objects = [];
   for (const name of ["mapground", "grid_terrain"]) {
     const layer = LAYERS[name];
@@ -643,8 +684,28 @@ function goalSurfaceIntersection(event) {
   return hits.length ? hits[0].point : null;
 }
 
+function initialPoseSurfaceIntersection(event) {
+  setMapPickRay(event);
+  const candidates = [
+    ["mapground", "grid_terrain"],
+    ["global_map", "mapcloud"],
+  ];
+  for (const layers of candidates) {
+    const objects = layers.map((name) => LAYERS[name])
+      .filter((layer) => layer?.enabled && layer.object)
+      .map((layer) => layer.object);
+    const [hit] = raycaster.intersectObjects(objects, false);
+    if (!hit) continue;
+    if (!hit.object.isPoints || hit.index === undefined) return hit.point;
+    const point = new THREE.Vector3().fromBufferAttribute(
+      hit.object.geometry.getAttribute("position"), hit.index);
+    return hit.object.localToWorld(point);
+  }
+  return null;
+}
+
 function selectionIntersection(event) {
-  if (state.mode === "initial") return groundIntersection(event);
+  if (state.mode === "initial") return initialPoseSurfaceIntersection(event);
   if (state.mode === "goal") return goalSurfaceIntersection(event);
   return null;
 }
@@ -662,11 +723,13 @@ function panCameraByScreenDelta(dx, dy) {
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
   state.camera.target.addScaledVector(right, -dx * scale);
   state.camera.target.addScaledVector(up, dy * scale);
+  ensureMapRenderLoop();
 }
 
 function rotateCameraByScreenDelta(dx, dy) {
   state.camera.yaw += dx * 0.006;
   state.camera.pitch = Math.max(0.18, Math.min(1.38, state.camera.pitch + dy * 0.006));
+  ensureMapRenderLoop();
 }
 
 function handleTouchPanZoom(event) {
@@ -744,15 +807,15 @@ function makePointCloud(points, color, options = {}) {
   const yAt = (index) => (flat ? points[index * 3 + 1] : points[index][1]);
   for (let index = 0; index < count; index += 1) {
     const rawHeight = heightAt(index);
-    const height = Number.isFinite(rawHeight) ? rawHeight : 0;
-    if (Number.isFinite(rawHeight)) {
+    const finiteHeight = Number.isFinite(rawHeight);
+    if (heightColored && finiteHeight) {
       if (rawHeight < minHeight) minHeight = rawHeight;
       if (rawHeight > maxHeight) maxHeight = rawHeight;
     }
-    const p = rosToThree(xAt(index), yAt(index), height);
-    positions[index * 3] = p.x;
-    positions[index * 3 + 1] = p.y;
-    positions[index * 3 + 2] = p.z;
+    const offset = index * 3;
+    positions[offset] = xAt(index);
+    positions[offset + 1] = finiteHeight ? rawHeight : 0;
+    positions[offset + 2] = -yAt(index);
   }
   geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   const useVertexColors = heightColored && count > 0;
@@ -881,6 +944,7 @@ function updateLayerObject(name) {
       : makePointCloud(layer.points3d, layer.color, layer);
   layer.object.visible = layer.enabled;
   layerGroup.add(layer.object);
+  ensureMapRenderLoop();
 }
 
 function updateMappingLayerObject(name) {
@@ -892,6 +956,7 @@ function updateMappingLayerObject(name) {
   layer.object = makePointCloud(layer.points3d, layer.color, layer);
   layer.object.visible = layer.enabled;
   mappingLayerGroup.add(layer.object);
+  ensureMapRenderLoop();
 }
 
 function clearNavigationSceneState() {
@@ -910,7 +975,7 @@ function clearNavigationSceneState() {
 // pull the now-empty backend cache.  global_map/local_map are
 // localization-owned and stay until localization itself restarts.
 function clearNavigationLayers() {
-  ["mapcloud", "mapground", "obstacles", "grid_terrain"].forEach((name) => {
+  ["mapcloud", "mapground", "obstacles", "grid_terrain", "gpu_ground"].forEach((name) => {
     LAYERS[name].points3d = [];
     if (Array.isArray(LAYERS[name].colors)) LAYERS[name].colors = [];
     LAYERS[name].lastFetch3d = 0;
@@ -922,6 +987,7 @@ function clearNavigationLayers() {
     "mapground",
     "obstacles",
     "grid_terrain",
+    "gpu_ground",
   ]);
 }
 
@@ -990,12 +1056,15 @@ function markerPoseIsFinite(pose) {
   return !!pose && Number.isFinite(Number(pose.x)) && Number.isFinite(Number(pose.y));
 }
 
-function updateMarkerSlot(group, key, factory, pose) {
+function updateMarkerSlot(group, key, factory, pose, heightOffset = 0.1) {
   const slots =
     group.userData.markerSlots ||
     (group.userData.markerSlots = Object.create(null));
   if (!markerPoseIsFinite(pose)) {
-    if (slots[key]) slots[key].visible = false;
+    if (slots[key]?.visible) {
+      slots[key].visible = false;
+      ensureMapRenderLoop();
+    }
     return;
   }
   let marker = slots[key];
@@ -1008,22 +1077,28 @@ function updateMarkerSlot(group, key, factory, pose) {
   const y = Number(pose.y);
   const z = Number.isFinite(Number(pose.z)) ? Number(pose.z) : 0;
   const yaw = Number.isFinite(Number(pose.yaw)) ? Number(pose.yaw) : 0;
-  marker.position.copy(rosToThree(x, y, z + 0.1));
+  marker.position.copy(rosToThree(x, y, z + heightOffset));
   const direction =
     marker.userData.markerDirection ||
     (marker.userData.markerDirection = new THREE.Vector3());
   const attitude = rosPoseQuaternion(pose);
   if (attitude) {
-    // The marker group carries the full body attitude, so the arrow stays
-    // body-forward in local space and pitch/roll tilt it with the chassis.
+    // The marker group carries the full body attitude, so local vectors stay
+    // body-forward and pitch/roll/yaw tilt the whole mesh or arrow together.
     marker.quaternion.set(attitude.x, attitude.y, attitude.z, attitude.w);
     direction.set(1, 0, 0);
+  } else if (marker.userData.markerBodyRotatesYaw) {
+    marker.quaternion.set(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2));
+    direction.set(Math.cos(yaw), 0, -Math.sin(yaw)).normalize();
   } else {
     marker.quaternion.set(0, 0, 0, 1);
     direction.set(Math.cos(yaw), 0, -Math.sin(yaw)).normalize();
   }
-  marker.userData.markerArrow.setDirection(direction);
+  if (marker.userData.markerArrow) {
+    marker.userData.markerArrow.setDirection(direction);
+  }
   marker.visible = true;
+  ensureMapRenderLoop();
 }
 
 function makeArrowMarker(pose, color) {
@@ -1062,6 +1137,149 @@ function makeArrowMarker(pose, color) {
   return group;
 }
 
+function makeVehicleMarker(pose, color = 0x32d74b) {
+  const group = new THREE.Group();
+  const baseLinkHeight = 0.36;
+  const px = Number.isFinite(Number(pose && pose.x)) ? Number(pose.x) : 0;
+  const py = Number.isFinite(Number(pose && pose.y)) ? Number(pose.y) : 0;
+  const pz = Number.isFinite(Number(pose && pose.z)) ? Number(pose.z) : 0;
+  const yaw = Number.isFinite(Number(pose && pose.yaw)) ? Number(pose.yaw) : 0;
+  group.position.copy(rosToThree(px, py, pz));
+  group.quaternion.set(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2));
+
+  const ownedResources = [];
+  const ownGeo = (geometry) => {
+    ownedResources.push(geometry);
+    return geometry;
+  };
+  const ownMat = (material) => {
+    ownedResources.push(material);
+    return material;
+  };
+  const addPart = (geometry, material, x, y, z, rx = 0, ry = 0, rz = 0) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y - baseLinkHeight, z);
+    mesh.rotation.x = rx;
+    mesh.rotation.y = ry;
+    mesh.rotation.z = rz;
+    group.add(mesh);
+    return mesh;
+  };
+
+  const chassisMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x2b3340, roughness: 0.6, metalness: 0.4 }),
+  );
+  const hullMaterial = ownMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xd8e2ee,
+      roughness: 0.35,
+      metalness: 0.35,
+      emissive: 0x162230,
+    }),
+  );
+  const bumperMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x253041, roughness: 0.5, metalness: 0.4 }),
+  );
+  const deckMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x2d3748, roughness: 0.45, metalness: 0.4 }),
+  );
+  const accentMaterial = ownMat(new THREE.MeshBasicMaterial({ color }));
+  const tireMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x1b2028, roughness: 0.85 }),
+  );
+  const hubMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.6 }),
+  );
+  const mastMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b4656, roughness: 0.5, metalness: 0.4 }),
+  );
+  const lidarHousingMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.5 }),
+  );
+  const lidarRingMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+  const headlightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xe0f7ff }));
+  const taillightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xff453a }));
+  const headingMaterial = ownMat(
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 }),
+  );
+  const ringMaterial = ownMat(
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55 }),
+  );
+
+  // Lower chassis frame, main hull, front nose, upper deck, and accent trim.
+  addPart(ownGeo(new THREE.BoxGeometry(0.84, 0.08, 0.44)), chassisMaterial, 0, 0.16, 0);
+  addPart(ownGeo(new THREE.BoxGeometry(0.94, 0.20, 0.52)), hullMaterial, 0.02, 0.30, 0);
+  addPart(ownGeo(new THREE.BoxGeometry(0.20, 0.12, 0.48)), bumperMaterial, 0.50, 0.25, 0);
+  addPart(ownGeo(new THREE.BoxGeometry(0.54, 0.14, 0.44)), deckMaterial, -0.06, 0.46, 0);
+  addPart(ownGeo(new THREE.BoxGeometry(0.56, 0.035, 0.46)), accentMaterial, -0.06, 0.395, 0);
+
+  // Four Ackermann wheels sharing one tire geometry and one hub geometry.
+  const tireGeometry = ownGeo(new THREE.CylinderGeometry(0.16, 0.16, 0.11, 20));
+  const hubGeometry = ownGeo(new THREE.CylinderGeometry(0.085, 0.085, 0.118, 16));
+  for (const wx of [0.30, -0.30]) {
+    for (const wz of [-0.32, 0.32]) {
+      addPart(tireGeometry, tireMaterial, wx, 0.16, wz, Math.PI / 2, 0, 0);
+      addPart(hubGeometry, hubMaterial, wx, 0.16, wz, Math.PI / 2, 0, 0);
+    }
+  }
+
+  // Mast and Hesai spinning LiDAR head with cyan optical band.
+  addPart(ownGeo(new THREE.CylinderGeometry(0.032, 0.04, 0.18, 12)), mastMaterial, 0.08, 0.60, 0);
+  addPart(
+    ownGeo(new THREE.CylinderGeometry(0.085, 0.085, 0.11, 20)),
+    lidarHousingMaterial,
+    0.08,
+    0.72,
+    0,
+  );
+  addPart(
+    ownGeo(new THREE.CylinderGeometry(0.088, 0.088, 0.035, 20)),
+    lidarRingMaterial,
+    0.08,
+    0.72,
+    0,
+  );
+
+  // Front LED headlights and rear red taillights.
+  const headlightGeometry = ownGeo(new THREE.BoxGeometry(0.04, 0.06, 0.11));
+  const taillightGeometry = ownGeo(new THREE.BoxGeometry(0.035, 0.055, 0.11));
+  for (const lz of [-0.16, 0.16]) {
+    addPart(headlightGeometry, headlightMaterial, 0.59, 0.27, lz);
+    addPart(taillightGeometry, taillightMaterial, -0.46, 0.30, lz);
+  }
+
+  // Forward heading cone and subtle ground footprint ring.
+  addPart(
+    ownGeo(new THREE.ConeGeometry(0.12, 0.34, 12)),
+    headingMaterial,
+    0.80,
+    0.24,
+    0,
+    0,
+    0,
+    -Math.PI / 2,
+  );
+  addPart(
+    ownGeo(new THREE.TorusGeometry(0.78, 0.028, 10, 48)),
+    ringMaterial,
+    0,
+    0,
+    0,
+    Math.PI / 2,
+    0,
+    0,
+  );
+
+  group.userData.markerBodyRotatesYaw = true;
+  group.userData.markerDirection = new THREE.Vector3(
+    Math.cos(yaw),
+    0,
+    -Math.sin(yaw),
+  ).normalize();
+  group.userData.markerOwnedResources = ownedResources;
+  return group;
+}
+
 function updateTargetMarkers() {
   updateMarkerSlot(
     markerGroup,
@@ -1079,26 +1297,24 @@ function updateTargetMarkers() {
 }
 
 function updateVehicleMarker() {
-  const pose =
-    state.showVehicle && state.odom && state.odom.pose ? state.odom.pose : null;
+  const pose = state.showVehicle ? state.odom?.vehicle_pose : null;
   updateMarkerSlot(
     vehicleGroup,
     "vehicle",
-    () => makeArrowMarker({ ...state.odom.pose, layer: "mapcloud" }, 0x32d74b),
+    () => makeVehicleMarker(pose, 0x32d74b),
     pose,
+    0,
   );
 }
 
 function updateMappingVehicleMarker() {
-  const pose =
-    state.showMappingVehicle && state.mappingOdom && state.mappingOdom.pose
-      ? state.mappingOdom.pose
-      : null;
+  const pose = state.showMappingVehicle ? state.mappingOdom?.vehicle_pose : null;
   updateMarkerSlot(
     mappingVehicleGroup,
     "mapping-vehicle",
-    () => makeArrowMarker(state.mappingOdom.pose, 0x32d74b),
+    () => makeVehicleMarker(pose, 0x32d74b),
     pose,
+    0,
   );
 }
 
@@ -1258,7 +1474,10 @@ function updatePerceptionWindow() {
     state.view === "3d"
   );
   if (!visible) {
-    perceptionWindowGroup.visible = false;
+    if (perceptionWindowGroup.visible) {
+      perceptionWindowGroup.visible = false;
+      ensureMapRenderLoop();
+    }
     return;
   }
   buildPerceptionWindowGeometry(layer);
@@ -1274,6 +1493,7 @@ function updatePerceptionWindow() {
     perceptionWindowGroup.rotation.set(0, pose.yaw || 0, 0);
   }
   perceptionWindowGroup.visible = true;
+  ensureMapRenderLoop();
 }
 // --- End perception window overlay
 
@@ -1283,6 +1503,7 @@ function pathPointToThree(point) {
 }
 
 function updatePaths() {
+  ensureMapRenderLoop();
   disposeGroupResources(pathGroup);
   if (state.hideCompletedPaths) return;
   // The predicted local trajectory shares this pipeline but has its own
@@ -1333,6 +1554,7 @@ function updatePaths() {
 }
 
 function updateMappingPath() {
+  ensureMapRenderLoop();
   disposeGroupResources(mappingPathGroup);
   if (!state.showMappingPath || !state.mappingPath || state.mappingPath.length < 2) return;
   const points = state.mappingPath.map((point) => pathPointToThree(point));
@@ -1344,6 +1566,86 @@ function updateMappingPath() {
   );
   line.name = "mapping_path";
   mappingPathGroup.add(line);
+}
+
+function updateMappingExplorationPaths() {
+  ensureMapRenderLoop();
+  disposeGroupResources(mappingExplorationPathGroup);
+  const pathColors = {
+    exploration_global_path: 0x38bdf8,
+    exploration_local_path: 0xff9f0a,
+  };
+  const trajectoryColor = 0xffe600;
+  Object.entries(state.mappingExtraPaths || {}).forEach(([topic, path]) => {
+    const isTrajectory = Boolean(
+      state.explorationTrajectoryTopic && topic === state.explorationTrajectoryTopic,
+    );
+    if (isTrajectory ? !state.showExplorationTrajectory : !state.showExplorationPaths) return;
+    if (!path || path.length < 2) return;
+    const points = path.map((point) => {
+      const p = pathPointToThree(point);
+      if (isTrajectory) p.y += 0.05;
+      return p;
+    });
+    const pathCurve = new THREE.CatmullRomCurve3(points);
+    const geometry = new THREE.TubeGeometry(
+      pathCurve,
+      Math.max(2, points.length * 2),
+      isTrajectory ? 0.14 : 0.16,
+      8,
+      false,
+    );
+    const line = new THREE.Mesh(
+      geometry,
+      new THREE.MeshBasicMaterial({
+        color: isTrajectory ? trajectoryColor : (pathColors[topic] || 0x38bdf8),
+        transparent: true,
+        opacity: 0.92,
+      }),
+    );
+    line.name = topic;
+    mappingExplorationPathGroup.add(line);
+  });
+}
+
+function updateExplorationWaypoint() {
+  ensureMapRenderLoop();
+  disposeGroupResources(mappingWaypointGroup);
+  const wp = state.explorationWaypoint;
+  if (!state.showExplorationWaypoint || !wp) return;
+  const x = Number(wp.x);
+  const y = Number(wp.y);
+  const z = Number.isFinite(Number(wp.z)) ? Number(wp.z) : 0;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const anchor = rosToThree(x, y, z);
+  const color = wp.status === "stale" ? 0xff9f0a : 0xff2d55;
+
+  const sphere = new THREE.Mesh(
+    new THREE.SphereGeometry(0.28, 18, 14),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }),
+  );
+  sphere.position.set(anchor.x, anchor.y + 0.55, anchor.z);
+
+  const stem = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.04, 0.04, 0.55, 10),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85 }),
+  );
+  stem.position.set(anchor.x, anchor.y + 0.275, anchor.z);
+
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.35, 0.5, 32),
+    new THREE.MeshBasicMaterial({
+      color,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+    }),
+  );
+  ring.rotation.x = Math.PI / 2;
+  ring.position.set(anchor.x, anchor.y + 0.04, anchor.z);
+
+  mappingWaypointGroup.add(sphere, stem, ring);
 }
 
 async function pollState() {
@@ -1362,7 +1664,7 @@ async function pollState() {
 
 async function pollLogs() {
   try {
-    const url = `/api/logs?chassis=${lastLogSeq.chassis}&imu=${lastLogSeq.imu}&lidar=${lastLogSeq.lidar}&localization=${lastLogSeq.localization}&navigation=${lastLogSeq.navigation}&mapping=${lastLogSeq.mapping}`;
+    const url = `/api/logs?chassis=${lastLogSeq.chassis}&imu=${lastLogSeq.imu}&lidar=${lastLogSeq.lidar}&localization=${lastLogSeq.localization}&navigation=${lastLogSeq.navigation}&mapping=${lastLogSeq.mapping}&exploration=${lastLogSeq.exploration}`;
     const data = await getJson(url);
     updateTerminalLog("chassis", data.logs && data.logs.chassis);
     updateTerminalLog("imu", data.logs && data.logs.imu);
@@ -1370,6 +1672,7 @@ async function pollLogs() {
     updateTerminalLog("localization", data.logs && data.logs.localization);
     updateTerminalLog("navigation", data.logs && data.logs.navigation);
     updateTerminalLog("mapping", data.logs && data.logs.mapping);
+    updateTerminalLog("exploration", data.logs && data.logs.exploration);
   } catch (_error) {
     updateTerminalLog("chassis", null);
     updateTerminalLog("imu", null);
@@ -1377,6 +1680,7 @@ async function pollLogs() {
     updateTerminalLog("localization", null);
     updateTerminalLog("navigation", null);
     updateTerminalLog("mapping", null);
+    updateTerminalLog("exploration", null);
   }
 }
 
@@ -2011,20 +2315,25 @@ function createRefreshController({
   navigationLayers,
   mappingLayers,
   getPathTopics = () => [],
+  getMappingExtraPaths = () => [],
   pathsVisible = () => true,
   mappingPathVisible = () => true,
+  mappingExtraPathVisible = () => false,
   applyNavigationLayer = () => {},
   applyMappingLayer = () => {},
   applyPath = () => {},
   applyMappingPath = () => {},
+  applyMappingExtraPath = () => {},
   applyPose = () => {},
   clearPath = () => {},
   clearMappingPath = () => {},
+  clearMappingExtraPath = () => {},
   clearPose = () => {},
   isHidden = () => false,
 }) {
   const pathTasks = new Map();
-  const mappingPathTask = makePathTask("mapping_path");
+  const mappingExtraPathTasks = new Map();
+  const mappingPathTask = makePathTask("mapping_path", "mapping");
   const cloudTasks = new Map();
   const poseApplied = { nav: -1, mapping: -1 };
   const poseGeneration = { nav: null, mapping: null };
@@ -2043,9 +2352,10 @@ function createRefreshController({
     return { key, interval, due: 0, inFlight: false, generation: 0 };
   }
 
-  function makePathTask(key) {
+  function makePathTask(key, owner = "nav") {
     return {
       key,
+      owner,
       latestVersion: -1,
       appliedVersion: -1,
       serverGeneration: null,
@@ -2065,7 +2375,7 @@ function createRefreshController({
     const topics = Array.from(new Set(getPathTopics() || []));
     for (const topic of topics) {
       if (topic !== "mapping_path" && !pathTasks.has(topic)) {
-        pathTasks.set(topic, makePathTask(topic));
+        pathTasks.set(topic, makePathTask(topic, "nav"));
       }
     }
     for (const topic of Array.from(pathTasks.keys())) {
@@ -2076,19 +2386,46 @@ function createRefreshController({
     }
   }
 
+  function syncMappingExtraPathTasks() {
+    const topics = Array.from(new Set(getMappingExtraPaths() || []));
+    for (const topic of topics) {
+      if (topic !== "mapping_path" && !mappingExtraPathTasks.has(topic)) {
+        mappingExtraPathTasks.set(topic, makePathTask(topic, "mapping_extra"));
+      }
+    }
+    for (const topic of Array.from(mappingExtraPathTasks.keys())) {
+      if (!topics.includes(topic)) {
+        mappingExtraPathTasks.delete(topic);
+        clearMappingExtraPath(topic);
+      }
+    }
+  }
+
   function ensurePathTask(topic) {
     if (topic === "mapping_path") return mappingPathTask;
     let task = pathTasks.get(topic);
     if (!task) {
-      task = makePathTask(topic);
+      task = makePathTask(topic, "nav");
       pathTasks.set(topic, task);
     }
     return task;
   }
 
+  function ensureMappingExtraPathTask(topic) {
+    let task = mappingExtraPathTasks.get(topic);
+    if (!task) {
+      task = makePathTask(topic, "mapping_extra");
+      mappingExtraPathTasks.set(topic, task);
+    }
+    return task;
+  }
+
   function pathTaskVisible(task) {
-    if (task.key === "mapping_path") {
+    if (task.owner === "mapping") {
       return getView() === "mapping" && mappingPathVisible();
+    }
+    if (task.owner === "mapping_extra") {
+      return getView() === "mapping" && mappingExtraPathVisible(task.key);
     }
     return getView() === "3d" && pathsVisible(task.key);
   }
@@ -2100,12 +2437,14 @@ function createRefreshController({
     task.latestCleared = false;
     task.serverGeneration = null;
     task.retryAt = 0;
-    if (task.key === "mapping_path") clearMappingPath();
+    if (task.owner === "mapping") clearMappingPath();
+    else if (task.owner === "mapping_extra") clearMappingExtraPath(task.key);
     else clearPath(task.key);
   }
 
   function resetAllPathTasks() {
     for (const task of pathTasks.values()) resetPathTaskLifecycle(task);
+    for (const task of mappingExtraPathTasks.values()) resetPathTaskLifecycle(task);
     resetPathTaskLifecycle(mappingPathTask);
   }
 
@@ -2362,19 +2701,9 @@ function createRefreshController({
     if (!task.inFlight) requestCloudLayer(task);
   }
 
-  function notePathEntry(entry) {
-    const topic = typeof entry.layer === "string" ? entry.layer : "";
-    if (!topic) return;
-    if (
-      topic !== "mapping_path" &&
-      !(getPathTopics() || []).includes(topic)
-    ) {
-      // Never create an arbitrary path resource from an event.
-      return;
-    }
+  function applyPathMetadata(task, entry) {
     const version = Number(entry.version);
     if (!Number.isFinite(version)) return;
-    const task = ensurePathTask(topic);
     const serverGeneration = numeric(entry.generation);
     let lifecycleReset = false;
     if (serverGeneration !== null) {
@@ -2403,13 +2732,31 @@ function createRefreshController({
       task.appliedVersion = Math.max(task.appliedVersion, version);
       task.latestCleared = true;
       if (!lifecycleReset) {
-        if (task.key === "mapping_path") clearMappingPath();
+        if (task.owner === "mapping") clearMappingPath();
+        else if (task.owner === "mapping_extra") clearMappingExtraPath(task.key);
         else clearPath(task.key);
       }
       return;
     }
     task.latestCleared = false;
     if (!task.inFlight) requestPath(task.key, task);
+  }
+
+  function notePathEntry(entry) {
+    const topic = typeof entry.layer === "string" ? entry.layer : "";
+    if (!topic) return;
+    if (topic === "mapping_path") {
+      applyPathMetadata(mappingPathTask, entry);
+      return;
+    }
+    const inNav = (getPathTopics() || []).includes(topic);
+    const inMappingExtra = (getMappingExtraPaths() || []).includes(topic);
+    if (!inNav && !inMappingExtra) {
+      // Never create an arbitrary path resource from an event.
+      return;
+    }
+    if (inNav) applyPathMetadata(ensurePathTask(topic), entry);
+    if (inMappingExtra) applyPathMetadata(ensureMappingExtraPathTask(topic), entry);
   }
 
   function poseRevision(entry, pose) {
@@ -2429,6 +2776,7 @@ function createRefreshController({
       pose && typeof pose === "object" ? numeric(pose.qy) : null,
       pose && typeof pose === "object" ? numeric(pose.qz) : null,
       pose && typeof pose === "object" ? numeric(pose.qw) : null,
+      pose?.vehicle_pose ?? null,
     ]);
   }
 
@@ -2501,6 +2849,7 @@ function createRefreshController({
     );
     applyPose(kind, {
       pose: { x, y, z, yaw, ...(hasAttitude ? attitude : {}) },
+      ...(pose.vehicle_pose ? { vehicle_pose: pose.vehicle_pose } : {}),
       status: entry.status,
       frame_id: entry.frame_id,
       age: numeric(pose.age),
@@ -2551,7 +2900,8 @@ function createRefreshController({
   }
 
   function requestPath(topic, task, { force = false } = {}) {
-    if (topic !== "mapping_path" && pathTasks.get(topic) !== task) return null;
+    if (task.owner === "nav" && pathTasks.get(topic) !== task) return null;
+    if (task.owner === "mapping_extra" && mappingExtraPathTasks.get(topic) !== task) return null;
     if (task.inFlight || isHidden()) return null;
     if (!pathTaskVisible(task)) return null;
     if (!force && task.latestVersion <= task.appliedVersion) return null;
@@ -2560,13 +2910,14 @@ function createRefreshController({
     task.inFlight = true;
     const generation = task.generation;
     const requestedVersion = task.latestVersion;
-    const url = topic === "mapping_path"
+    const url = task.owner === "mapping"
       ? "/api/mapping/path"
       : `/api/path?topic=${encodeURIComponent(topic)}`;
     return (async () => {
       try {
         const data = await getJson(url);
-        if (topic !== "mapping_path" && pathTasks.get(topic) !== task) return;
+        if (task.owner === "nav" && pathTasks.get(topic) !== task) return;
+        if (task.owner === "mapping_extra" && mappingExtraPathTasks.get(topic) !== task) return;
         const epochState = observeEpoch(data && data.epoch);
         if (epochState === "stale") return;
         if (epochState === "new") {
@@ -2594,7 +2945,8 @@ function createRefreshController({
           return;
         }
         const points = Array.isArray(data.points) ? data.points : [];
-        if (topic === "mapping_path") applyMappingPath(points);
+        if (task.owner === "mapping") applyMappingPath(points);
+        else if (task.owner === "mapping_extra") applyMappingExtraPath(topic, points);
         else applyPath(topic, points);
         task.retryAt = 0;
         if (responseVersion !== null) {
@@ -2622,7 +2974,14 @@ function createRefreshController({
   function drainPathTasks(at, started) {
     if (isHidden()) return;
     if (getView() === "3d") syncPathTasks();
+    if (getView() === "mapping") syncMappingExtraPathTasks();
     for (const task of pathTasks.values()) {
+      if (task.inFlight || task.latestVersion <= task.appliedVersion) continue;
+      if (task.retryAt && at < task.retryAt) continue;
+      const request = requestPath(task.key, task);
+      if (request) started.push(request);
+    }
+    for (const task of mappingExtraPathTasks.values()) {
       if (task.inFlight || task.latestVersion <= task.appliedVersion) continue;
       if (task.retryAt && at < task.retryAt) continue;
       const request = requestPath(task.key, task);
@@ -2640,9 +2999,14 @@ function createRefreshController({
 
   function pollPathFallback(names) {
     const started = [];
-    const topics = Array.from(new Set(names || getPathTopics() || []));
+    const inMapping = getView() === "mapping";
+    const topics = Array.from(new Set(
+      names || (inMapping ? ["mapping_path", ...(getMappingExtraPaths() || [])] : getPathTopics()) || [],
+    ));
     for (const topic of topics) {
-      const task = ensurePathTask(topic);
+      const task = (inMapping && topic !== "mapping_path")
+        ? ensureMappingExtraPathTask(topic)
+        : ensurePathTask(topic);
       if (task.inFlight || !pathTaskVisible(task)) continue;
       task.retryAt = 0;
       const request = requestPath(topic, task, { force: true });
@@ -2702,6 +3066,17 @@ function createRefreshController({
     }
   }
 
+  function invalidateMappingExtraPaths() {
+    syncMappingExtraPathTasks();
+    for (const [topic, task] of mappingExtraPathTasks) {
+      invalidateTask(task);
+      task.latestVersion = -1;
+      task.appliedVersion = -1;
+      task.serverGeneration = null;
+      clearMappingExtraPath(topic);
+    }
+  }
+
   return {
     tick,
     noteCloudMetadata,
@@ -2710,6 +3085,7 @@ function createRefreshController({
     invalidateNavigationLayer,
     invalidateNavigationLayers,
     invalidatePaths,
+    invalidateMappingExtraPaths,
   };
 }
 
@@ -2909,6 +3285,11 @@ const refreshController = createRefreshController({
   navigationLayers: LAYERS,
   mappingLayers: MAPPING_LAYERS,
   getPathTopics: () => state.pathTopics,
+  getMappingExtraPaths: () => [
+    "exploration_local_path",
+    "exploration_global_path",
+    ...(state.explorationTrajectoryTopic ? [state.explorationTrajectoryTopic] : []),
+  ],
   pathsVisible: (topic) => {
     const isPredicted = Boolean(
       state.trajectoryTopic && topic === state.trajectoryTopic,
@@ -2919,6 +3300,11 @@ const refreshController = createRefreshController({
     return enabled && !state.hideCompletedPaths;
   },
   mappingPathVisible: () => state.showMappingPath,
+  mappingExtraPathVisible: (topic) => (
+    state.explorationTrajectoryTopic && topic === state.explorationTrajectoryTopic
+      ? state.showExplorationTrajectory
+      : state.showExplorationPaths
+  ),
   isHidden: () => document.hidden,
   applyNavigationLayer(name, layer) {
     if (layer.points3d.length) state.mapSceneCleared = false;
@@ -2943,6 +3329,15 @@ const refreshController = createRefreshController({
     state.mappingPath = points;
     updateMappingPath();
   },
+  applyMappingExtraPath(topic, points) {
+    const isTrajectory = Boolean(
+      state.explorationTrajectoryTopic && topic === state.explorationTrajectoryTopic,
+    );
+    const enabled = isTrajectory ? state.showExplorationTrajectory : state.showExplorationPaths;
+    if (state.view !== "mapping" || !enabled) return;
+    state.mappingExtraPaths[topic] = points;
+    updateMappingExplorationPaths();
+  },
   applyPose(kind, odom) {
     if (kind === "mapping") updateMappingPose(odom);
     else updateNavigationPose(odom);
@@ -2954,6 +3349,10 @@ const refreshController = createRefreshController({
   clearMappingPath() {
     state.mappingPath = [];
     updateMappingPath();
+  },
+  clearMappingExtraPath(topic) {
+    delete state.mappingExtraPaths[topic];
+    updateMappingExplorationPaths();
   },
   clearPose(kind) {
     if (kind === "mapping") updateMappingPose(null);
@@ -2984,10 +3383,17 @@ function desiredCloudStream() {
   }
   if (state.view === "mapping") {
     const layers = Object.keys(MAPPING_LAYERS).filter((name) => MAPPING_LAYERS[name].enabled);
+    const paths = ["mapping_path"];
+    if (state.showExplorationPaths) {
+      paths.push("exploration_local_path", "exploration_global_path");
+    }
+    if (state.showExplorationTrajectory && state.explorationTrajectoryTopic) {
+      paths.push(state.explorationTrajectoryTopic);
+    }
     return {
       group: "mapping",
       layers,
-      paths: ["mapping_path"],
+      paths,
       pose: "mapping",
     };
   }
@@ -3119,12 +3525,13 @@ function updateLivePose(data) {
 }
 
 function updateStatus(data) {
+  if (updateVehicleSelector(data.vehicle)) return;
   // Pose is applied only from the SSE snapshot/event.  A slower /api/state poll
   // must never overwrite a newer pushed pose.
   state.navigationAction = data.navigation_action || null;
   state.perceptionWindow = data.perception_window || null;
   updatePerceptionWindow();
-  updateNavigationReadiness(data.navigation_ready);
+  updateNavigationReadiness(data.navigation_ready, data.planner_result);
   if (!state.navigationPlannerPending) {
     state.navigationPlanner =
       data.navigation_planner === "grid" ? "grid" : "original";
@@ -3156,6 +3563,102 @@ function updateStatus(data) {
   if (topicsChanged) syncCloudStream();
 }
 
+function updateVehicleSelector(vehicle) {
+  if (vehicle?.session) {
+    if (state.vehicle && vehicle.session !== state.vehicle.session) {
+      window.location.reload();
+      return true;
+    }
+    state.vehicle = vehicle;
+  }
+  const select = document.getElementById("vehicleSelect");
+  const note = document.getElementById("vehicleStatus");
+  if (!select || !note) return false;
+  if (!state.vehicleSwitchPending && state.vehicle) {
+    select.value = state.vehicle.active;
+  }
+  select.disabled = state.vehicleSwitchPending || !state.vehicle?.available;
+  const text = state.vehicleSwitchPending ? "正在切换车辆…" :
+    (state.vehicleSwitchError || state.vehicle?.blocked_reason || "");
+  note.textContent = text;
+  note.hidden = !text;
+  note.classList.toggle("error", Boolean(state.vehicleSwitchError));
+  for (const target of state.vehicle?.unavailable_targets || []) updateManagedProcessButton(target);
+  return false;
+}
+
+async function selectVehicle(vehicle) {
+  if (!state.vehicle?.available || state.vehicleSwitchPending || vehicle === state.vehicle.active) return;
+  state.vehicleSwitchPending = true;
+  state.vehicleSwitchError = "";
+  updateVehicleSelector();
+  try {
+    await stopTeleop("vehicle switch");
+    await postJson("/api/vehicle", { vehicle });
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const current = await getJson("/api/vehicle").catch(() => null);
+      if (current?.active === vehicle && current.session !== state.vehicle.session) {
+        window.location.reload();
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+    }
+    throw new Error("等待车辆切换超时，请刷新页面查看当前车辆");
+  } catch (error) {
+    state.vehicleSwitchError = error.message;
+  }
+  state.vehicleSwitchPending = false;
+  updateVehicleSelector();
+}
+
+function updateExplorationDisplay(data) {
+  const statusEl = document.getElementById("explorationStatus");
+  const wpX = document.getElementById("explorationWpX");
+  const wpY = document.getElementById("explorationWpY");
+  const wpZ = document.getElementById("explorationWpZ");
+  if (!statusEl || !wpX || !wpY || !wpZ) return;
+
+  const exploration = data && data.exploration ? data.exploration : null;
+  const waypoint = exploration && exploration.waypoint ? exploration.waypoint : null;
+  state.explorationState = exploration;
+  state.explorationWaypoint = waypoint;
+
+  const running = Boolean(
+    (exploration && typeof exploration.running === "boolean" && exploration.running) ||
+    state.explorationRunning,
+  );
+  if (!running && !waypoint && !(exploration && exploration.finished)) {
+    statusEl.textContent = "未启动";
+  } else if (exploration && exploration.finished) {
+    statusEl.textContent = "探索完成";
+  } else if (waypoint) {
+    statusEl.textContent = waypoint.status === "stale" ? "目标点数据较旧" : "探索中";
+  } else {
+    statusEl.textContent = "已启动，等待目标点...";
+  }
+
+  wpX.textContent = waypoint ? fmt(waypoint.x) : "--";
+  wpY.textContent = waypoint ? fmt(waypoint.y) : "--";
+  wpZ.textContent = waypoint ? fmt(waypoint.z) : "--";
+  updateExplorationWaypoint();
+}
+
+function clearExplorationVisuals() {
+  ["frontier", "obstacles", "terrain", "gpu_ground"].forEach((name) => {
+    if (!MAPPING_LAYERS[name]) return;
+    MAPPING_LAYERS[name].points3d = [];
+    MAPPING_LAYERS[name].lastFetch3d = 0;
+    updateMappingLayerObject(name);
+  });
+  state.mappingExtraPaths = {};
+  state.explorationWaypoint = null;
+  state.explorationState = null;
+  refreshController.invalidateMappingExtraPaths();
+  updateMappingExplorationPaths();
+  updateExplorationDisplay(null);
+}
+
 function updateMappingStatus(data) {
   // Mapping pose is pushed through the same revision stream; do not apply the
   // stale pose carried by this slower status payload.
@@ -3163,16 +3666,34 @@ function updateMappingStatus(data) {
   sources.innerHTML = "";
   if (!data) {
     sources.appendChild(sourceRow("mapping", { status: "waiting", age: null, frame_id: "", count: 0 }));
+    updateExplorationDisplay(null);
     return;
+  }
+  if (typeof data.trajectory_topic === "string" &&
+      data.trajectory_topic !== state.explorationTrajectoryTopic) {
+    state.explorationTrajectoryTopic = data.trajectory_topic;
+    syncCloudStream();
   }
   Object.entries(data.layers || {}).forEach(([name, summary]) => sources.appendChild(sourceRow(name, summary)));
   sources.appendChild(sourceRow("path", data.path));
+  Object.entries(data.exploration_paths || {}).forEach(([name, summary]) => {
+    sources.appendChild(sourceRow(name, summary));
+  });
+  if (data.exploration && data.exploration.waypoint) {
+    sources.appendChild(sourceRow("waypoint", { ...data.exploration.waypoint, count: 1 }));
+  }
   sources.appendChild(sourceRow("odom", data.odom));
+  updateExplorationDisplay(data);
 }
 
 function updateSaveMapStatus(status) {
   const button = document.getElementById("openSaveMap");
   const result = document.getElementById("saveMapStatus");
+  const tiledOption = document.getElementById("saveMapTiled");
+  if (tiledOption && typeof status?.supports_tiled_map === "boolean") {
+    tiledOption.disabled = !status.supports_tiled_map;
+    tiledOption.closest("label").style.display = status.supports_tiled_map ? "" : "none";
+  }
   const running = status && status.state === "running";
   button.disabled = !status || !status.available || running;
   if (running) {
@@ -3352,8 +3873,8 @@ async function submitSaveMap(event) {
   try {
     await postJson("/api/mapping/save_map", {
       destination,
-      save_ground_map: document.getElementById("saveMapGround").checked,
-      save_tiled_map: document.getElementById("saveMapTiled").checked,
+      save_tiled_map: !document.getElementById("saveMapTiled").disabled &&
+        document.getElementById("saveMapTiled").checked,
     });
     pollMappingState();
   } catch (error) {
@@ -3612,11 +4133,98 @@ function sourceRow(name, summary) {
   return row;
 }
 
-function updateNavigationReadiness(readiness) {
-  const element = document.getElementById("navigationReady");
-  const ready = readiness && readiness.ready;
-  element.textContent = readiness && readiness.message ? readiness.message : "waiting for relocalization";
-  element.className = `readiness ${ready ? "ready" : "waiting"}`;
+const plannerReasonLabels = {
+  waiting_static_map: "等待静态地图",
+  waiting_cost_scene: "等待代价场景",
+  waiting_terrain: "等待地形数据",
+  waiting_distance_field: "等待距离场",
+  source_unverified: "等待地图来源校验",
+  source_mismatch: "地图来源不一致",
+  frame_mismatch: "地图坐标系不一致",
+  start_projection_failed: "起点无法投影到地面",
+  goal_projection_failed: "目标点无法投影到地面",
+  start_goal_projection_failed: "起点和目标点无法投影到地面",
+  failed_projection: "起点或目标点无法投影到地面",
+  invalid_start: "起点无效",
+  invalid_goal: "目标点无效",
+  invalid_request: "规划请求无效",
+  failed_raw_route: "找不到可行路线",
+  no_route: "找不到可行路线",
+  budget_exhausted: "规划达到耗时或搜索上限",
+  latest_validation_invalid: "候选路径校验失败",
+  scene_latest_rejected: "候选路径校验失败",
+  scene_path_changed: "路径环境已变化",
+  scene_static_map_changed: "静态地图已变化",
+  "vehicle-capability-unconfigured": "车辆参数不完整",
+  busy: "规划器正在处理其他请求",
+  not_ready: "规划器未就绪",
+  internal_error: "规划器内部错误",
+};
+
+function plannerReasonLabel(code, detail, fallback) {
+  if (Object.hasOwn(plannerReasonLabels, code) && code.endsWith("projection_failed")) {
+    return plannerReasonLabels[code];
+  }
+  if (/\b(tf|transform)\b|extrapolation/i.test(detail || "")) {
+    return "坐标变换不可用";
+  }
+  if (/\b(stale|too old|out of date)\b/i.test(detail || "")) {
+    return "位姿或输入数据已过期";
+  }
+  return Object.hasOwn(plannerReasonLabels, code) ? plannerReasonLabels[code] : fallback;
+}
+
+function updateNavigationReadiness(readiness, result) {
+  const badge = document.getElementById("navigationReady");
+  const backend = readiness?.planner === "grid" ? "Grid" : "Original";
+  const localization = readiness?.localized ? "已定位" : "等待定位";
+  const plannerStatus = readiness?.planner_status;
+  let plannerMessage = readiness?.planner_message || "等待规划器上线";
+  if (plannerStatus === "planner_not_ready") {
+    plannerMessage = plannerReasonLabel(readiness.code, readiness.detail, plannerMessage);
+  } else if (plannerStatus === "planner_status_timeout" && Number.isFinite(readiness.age_sec)) {
+    plannerMessage += `（${readiness.age_sec.toFixed(1)} 秒未更新）`;
+  }
+  const badgeText = `${backend} · ${localization} · ${plannerMessage}`;
+  if (badge.textContent !== badgeText) badge.textContent = badgeText;
+  badge.className = `readiness ${readiness?.ready ? "ready" : "waiting"}`;
+
+  const readinessDetails = document.getElementById("plannerReadinessDetails");
+  readinessDetails.hidden = !readiness?.detail;
+  document.getElementById("plannerReadinessDetail").textContent = readiness?.detail || "";
+
+  const summary = document.getElementById("plannerResult");
+  const resultTime = document.getElementById("plannerResultTime");
+  const details = document.getElementById("plannerResultDetails");
+  if (!result) {
+    summary.textContent = "暂无规划结果";
+    resultTime.hidden = true;
+    details.hidden = true;
+    return;
+  }
+  const elapsed = result.elapsed_ms ? `${Number(result.elapsed_ms).toFixed(0)} ms` : "";
+  const length = result.path_length_m ? `${Number(result.path_length_m).toFixed(2)} m` : "";
+  const completed = new Date(Number(result.completed_at_unix) * 1000);
+  const hasTime = Number.isFinite(completed.getTime());
+  resultTime.hidden = !hasTime;
+  if (hasTime) {
+    resultTime.dateTime = completed.toISOString();
+    resultTime.textContent = completed.toLocaleTimeString();
+  }
+  const verdict = result.status === "success" ? ["规划成功", length, elapsed] :
+    result.status === "canceled" ? ["规划已取消"] :
+    ["规划失败", plannerReasonLabel(result.code, result.detail, "原因见详情")];
+  const resultText = verdict.filter(Boolean).join(" · ");
+  if (summary.textContent !== resultText) summary.textContent = resultText;
+  details.hidden = false;
+  const metadata = [
+    result.status !== "success" && elapsed && `耗时 ${elapsed}`,
+    result.request_id && `请求编号 ${result.request_id}`,
+    result.goal_seq && `目标编号 ${result.goal_seq}`,
+    (result.raw_code || result.code) && `错误码 ${result.raw_code || result.code}`,
+    result.detail,
+  ].filter(Boolean);
+  document.getElementById("plannerResultDetail").textContent = metadata.join("\n");
 }
 
 // --- Map selector ---------------------------------------------------------
@@ -3667,7 +4275,7 @@ function updateAutoRelocalizationControl() {
   button.setAttribute("aria-pressed", String(effective));
   button.setAttribute("aria-busy", String(state.mapSelectPending));
   if (!available) {
-    button.textContent = "自动重定位不可用";
+    button.textContent = selection?.localization_global_only ? "使用手动初始位姿" : "自动重定位不可用";
     button.title = selection && selection.name
       ? (selection.auto_relocalization_message ||
         "所选地图缺少 sc_db.bin，无法自动重定位")
@@ -3701,6 +4309,7 @@ function updateMapSelectionLock() {
       reason !== null ||
       state.mapSelectPending ||
       !selection ||
+      selection.localization_global_only ||
       !selection.name ||
       !selection.valid;
   }
@@ -3755,7 +4364,7 @@ function updateMapPanel() {
   warning.hidden = warningText === "";
   warning.textContent = warningText;
 
-  const savedMode = selection && selection.mode ? selection.mode : "auto";
+  const savedMode = selection?.localization_global_only ? "global" : (selection?.mode || "auto");
   modeSelect.value = savedMode;
 
   let statusMessage = "";
@@ -3980,7 +4589,7 @@ async function toggleAutoRelocalization() {
 // only returns lines with seq > this, so polling is incremental. 0 means
 // "nothing yet" and makes the server return the current full buffer, which we
 // replace into the element (first render / reconnect).
-const lastLogSeq = { chassis: 0, imu: 0, lidar: 0, localization: 0, navigation: 0, mapping: 0 };
+const lastLogSeq = { chassis: 0, imu: 0, lidar: 0, localization: 0, navigation: 0, mapping: 0, exploration: 0 };
 
 function updateTerminalLog(target, summary) {
   const stateElements = document.querySelectorAll(`[data-log-state="${target}"]`);
@@ -4209,6 +4818,7 @@ const MANAGED_PROCESS_LABELS = {
   localization: "Localization",
   navigation: "Navigation",
   mapping: "Mapping",
+  exploration: "Exploration",
   diagnostics: "话题与运动日志",
 };
 
@@ -4220,6 +4830,7 @@ function setManagedProcessRunning(target, running) {
   else if (target === "imu") state.imuRunning = running;
   else if (target === "lidar") state.lidarRunning = running;
   else if (target === "mapping") state.mappingRunning = running;
+  else if (target === "exploration") state.explorationRunning = running;
   if (previous === running) return;
   if (target === "localization") {
     if (running) invalidateNavigationMapCaches();
@@ -4227,6 +4838,8 @@ function setManagedProcessRunning(target, running) {
   } else if (target === "navigation" && !running) {
     clearNavigationSceneState();
     clearNavigationLayers();
+  } else if (target === "exploration" && !running) {
+    clearExplorationVisuals();
   }
   if (target === "navigation") updateNavigationPlannerPicker();
 }
@@ -4238,6 +4851,7 @@ function managedProcessRunning(target) {
   if (target === "imu") return state.imuRunning;
   if (target === "lidar") return state.lidarRunning;
   if (target === "mapping") return state.mappingRunning;
+  if (target === "exploration") return state.explorationRunning;
   return false;
 }
 
@@ -4264,6 +4878,7 @@ function managedProcessButtons(target) {
 function updateManagedProcessButton(target) {
   const running = managedProcessRunning(target);
   const pending = state.managedProcessPending[target];
+  const unavailable = state.vehicle?.unavailable_targets?.includes(target);
   const label = MANAGED_PROCESS_LABELS[target] || target;
   const action = running ? "Stop" : "Start";
   const text = pending
@@ -4277,6 +4892,12 @@ function updateManagedProcessButton(target) {
     button.classList.toggle("start-log", !running);
     button.classList.toggle("stop-log", running);
     button.setAttribute("aria-pressed", String(running));
+    if (unavailable && !running) {
+      button.disabled = true;
+      button.title = target === "exploration"
+        ? "当前探索配置仅用于双轮差速车"
+        : "请在仿真或车端启动此设备";
+    }
     button.setAttribute("aria-busy", String(Boolean(pending)));
   });
 }
@@ -4471,6 +5092,8 @@ async function postNavigationCommand(path, failureLabel) {
 const JOYSTICK_SEND_INTERVAL_MS = 100;
 const JOYSTICK_DEADZONE = 0.08;
 const STICK_ROLES = ["throttle", "steering"];
+const TELEOP_ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const KEYBOARD_THROTTLE = 0.5;
 
 const teleop = {
   clientId: viewerSessionId(),
@@ -4483,6 +5106,7 @@ const teleop = {
   sendTimer: null,
   layoutMode: false,
   pointers: { throttle: null, steering: null },
+  keys: new Set(),
 };
 
 // Normalize one stick offset to its single axis.  The throttle stick is
@@ -4543,6 +5167,10 @@ function anyTeleopPointer() {
   return teleop.pointers.throttle !== null || teleop.pointers.steering !== null;
 }
 
+function hasTeleopInput() {
+  return anyTeleopPointer() || teleop.keys.size > 0;
+}
+
 function resetStickAxis(role) {
   teleop.pointers[role] = null;
   teleop[role] = 0;
@@ -4550,6 +5178,7 @@ function resetStickAxis(role) {
 }
 
 function resetTeleopAxes() {
+  teleop.keys.clear();
   for (const role of STICK_ROLES) resetStickAxis(role);
 }
 
@@ -4613,27 +5242,72 @@ async function sendTeleopCommand(throttle, steering, force = false) {
     // stick, or surface a stop; only the latest seq runs the global safety
     // stop.  Resolve like the stale accepted response so callers can ignore it.
     if (seq !== teleop.seq) return true;
+    const keyboardStopRequired = teleop.keys.size > 0 && teleop.stopRequired;
     stopTeleopSendLoop();
     resetTeleopAxes();
     teleop.active = false;
     teleop.lastSentAt = -Infinity;
     surfaceJoystickError(`drive stopped: ${error.message}`);
+    if (keyboardStopRequired) await sendTeleopCommand(0, 0, true);
     return false;
   }
 }
 
 async function stopTeleop(reason, force = false) {
-  const wasActive =
-    teleop.active ||
-    teleop.pointers.throttle !== null ||
-    teleop.pointers.steering !== null ||
-    teleop.stopRequired;
+  const wasActive = teleop.active || hasTeleopInput() || teleop.stopRequired;
   stopTeleopSendLoop();
   resetTeleopAxes();
   teleop.active = false;
   teleop.lastSentAt = -Infinity;
   if (!wasActive && !force) return;
   await sendTeleopCommand(0, 0, true);
+}
+
+function updateKeyboardTeleop() {
+  const { keys } = teleop;
+  if (keys.size === 0) return stopTeleop("keyboard release", true);
+
+  const throttle = KEYBOARD_THROTTLE * (Number(keys.has("ArrowUp")) - Number(keys.has("ArrowDown")));
+  const steering = Number(keys.has("ArrowLeft")) - Number(keys.has("ArrowRight"));
+  if (throttle === teleop.throttle && steering === teleop.steering) return;
+
+  teleop.throttle = throttle;
+  teleop.steering = steering;
+  teleop.active = anyTeleopAxis();
+  startTeleopSendLoop();
+  return sendTeleopCommand(throttle, steering, true);
+}
+
+function ignoresTeleopKeys(target) {
+  return target?.isContentEditable || target?.closest?.("input, textarea, select, dialog, #tfTree");
+}
+
+function handleTeleopKeyDown(event) {
+  if (
+    !TELEOP_ARROW_KEYS.has(event.key) || event.defaultPrevented ||
+    event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing ||
+    state.view !== "mapping" || !mappingJoystickVisibility.visible || document.hidden ||
+    teleop.layoutMode || anyTeleopPointer() || ignoresTeleopKeys(event.target)
+  ) return;
+
+  event.preventDefault();
+  if (event.repeat || teleop.keys.has(event.key)) return;
+  teleop.keys.add(event.key);
+  return updateKeyboardTeleop();
+}
+
+function handleTeleopKeyUp(event) {
+  if (!teleop.keys.delete(event.key)) return;
+  event.preventDefault();
+  return updateKeyboardTeleop();
+}
+
+function attachTeleopKeyboard() {
+  window.addEventListener("keydown", handleTeleopKeyDown);
+  window.addEventListener("keyup", handleTeleopKeyUp, true);
+  document.addEventListener("focusin", (event) => {
+    if (teleop.keys.size > 0 && ignoresTeleopKeys(event.target)) return stopTeleop("focus");
+  });
 }
 
 // Release one stick: zero only that axis and immediately send the combined
@@ -4662,13 +5336,13 @@ function sendTeleopKeepaliveStop() {
     client_id: teleop.clientId,
     seq: teleop.seq,
   });
-  if (navigator && typeof navigator.sendBeacon === "function") {
+  if (!state.vehicle?.session && navigator && typeof navigator.sendBeacon === "function") {
     navigator.sendBeacon("/api/teleop", body);
     return;
   }
   fetchWithTimeout("/api/teleop", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonRequestHeaders(),
     body,
     keepalive: true,
   }).catch(() => {});
@@ -4679,6 +5353,7 @@ async function stickPointerDown(role, event) {
   if (teleop.pointers[role] !== null) return;
   event.preventDefault();
   event.stopPropagation();
+  if (teleop.keys.size > 0) resetTeleopAxes();
   teleop.pointers[role] = event.pointerId;
   teleop.active = true;
   startTeleopSendLoop();
@@ -4712,7 +5387,7 @@ async function stickPointerUp(role, event) {
   if (!ownsPointer) {
     // A failed send clears the captured pointers but keeps the stop
     // obligation; the next release with no live axis still delivers the zero.
-    if (!teleop.stopRequired || anyTeleopPointer()) return;
+    if (!teleop.stopRequired || hasTeleopInput()) return;
     event.preventDefault();
     event.stopPropagation();
     await stopTeleop("release", true);
@@ -4726,7 +5401,7 @@ async function stickPointerUp(role, event) {
 async function stickPointerCancel(role, event) {
   const ownsPointer = event.pointerId === teleop.pointers[role];
   if (!ownsPointer) {
-    if (!teleop.stopRequired || anyTeleopPointer()) return;
+    if (!teleop.stopRequired || hasTeleopInput()) return;
     event.preventDefault();
     event.stopPropagation();
     await stopTeleop("cancel", true);
@@ -4773,10 +5448,9 @@ function routeStickTerminal(reason, event) {
   }
   // A failed send clears the captured pointers but keeps the stop obligation,
   // so the next terminal event for a now-unowned pointer must still deliver the
-  // zero.  It may only do so when no live pointer remains: a duplicate or
-  // cross-routed terminal event for one contact must never stop motion while
-  // another contact is still down.
-  if (!teleop.stopRequired || anyTeleopPointer()) return undefined;
+  // zero. A duplicate or unrelated terminal event must leave active steering
+  // and throttle inputs in place.
+  if (!teleop.stopRequired || hasTeleopInput()) return undefined;
   event.preventDefault();
   event.stopPropagation();
   return stopTeleop(reason, true);
@@ -4811,14 +5485,7 @@ async function handleVisibilityChange() {
 }
 
 function handlePageHide() {
-  if (
-    !teleop.active &&
-    teleop.pointers.throttle === null &&
-    teleop.pointers.steering === null &&
-    !teleop.stopRequired
-  ) {
-    return;
-  }
+  if (!teleop.active && !hasTeleopInput() && !teleop.stopRequired) return;
   stopTeleopSendLoop();
   resetTeleopAxes();
   teleop.active = false;
@@ -4931,7 +5598,7 @@ async function setMappingJoystickVisible(visible, options = {}) {
         if (joystick) joystick.hidden = true;
       }, hideMs);
     }
-    if (teleop.active || teleop.stopRequired || anyTeleopPointer()) await stopTeleop("tab");
+    if (teleop.active || teleop.stopRequired || hasTeleopInput()) await stopTeleop("tab");
     return;
   }
 
@@ -5290,6 +5957,7 @@ function applySavedLayerPreferences(saved) {
     LAYERS[name].enabled = saved[name];
     if (LAYERS[name].object) LAYERS[name].object.visible = saved[name];
   });
+  ensureMapRenderLoop();
   syncCloudStream();
   void refreshController.tick();
 }
@@ -5426,7 +6094,10 @@ function applyEffectiveSidebar(options = {}) {
 function setSidebarCollapsed(collapsed) {
   sidebarState.collapsed = Boolean(collapsed);
   // Deliberate toggle: keep the slide, only tab switches snap.
-  if (applyEffectiveSidebar().changed) beginLayoutTransition({ gridChanged: true });
+  if (applyEffectiveSidebar().changed) {
+    beginLayoutTransition({ gridChanged: true });
+    ensureMapRenderLoop();
+  }
 }
 
 function toggleSidebar() {
@@ -5704,6 +6375,8 @@ function setTab(tab) {
   vehicleGroup.visible = tab === "3d";
   mappingLayerGroup.visible = tab === "mapping";
   mappingPathGroup.visible = tab === "mapping";
+  mappingExplorationPathGroup.visible = tab === "mapping";
+  mappingWaypointGroup.visible = tab === "mapping";
   mappingVehicleGroup.visible = tab === "mapping";
   updatePerceptionWindow();
 
@@ -5775,8 +6448,8 @@ function setTab(tab) {
   }
 }
 
-function selectedPosePayload(includeZ) {
-  return { x: state.selection.x, y: state.selection.y, z: includeZ ? state.selection.z : 0, yaw: state.selection.yaw };
+function selectedPosePayload() {
+  return { ...state.selection };
 }
 
 function updatePublishPoseButton() {
@@ -5802,12 +6475,12 @@ async function publishPose() {
   }
   try {
     if (state.mode === "initial") {
-      const response = await postJson("/api/initialpose", selectedPosePayload(false));
+      const response = await postJson("/api/initialpose", selectedPosePayload());
       result.textContent = `${response.message} @ ${new Date(response.stamp * 1000).toLocaleTimeString()}`;
       return;
     }
     if (state.mode === "goal") {
-      const payload = selectedPosePayload(true);
+      const payload = selectedPosePayload();
       const response = await postJson("/api/goal", payload);
       state.activeGoal = { ...payload, publishedAt: response.stamp };
       state.lastGoal = { ...state.activeGoal };
@@ -5881,6 +6554,9 @@ function attachTopicLoggingEvents() {
 
 function attachEvents() {
   window.addEventListener("resize", noteLayoutResize);
+  document.getElementById("vehicleSelect").addEventListener("change", (event) => {
+    void selectVehicle(event.target.value);
+  });
   document.getElementById("tab3dMap").addEventListener("click", () => setTab("3d"));
   document.getElementById("tabMapping").addEventListener("click", () => setTab("mapping"));
   document.getElementById("tabSystem").addEventListener("click", () => setTab("system"));
@@ -5951,6 +6627,7 @@ function attachEvents() {
       layerPreferencesDirty = true;
       LAYERS[input.dataset.layer].enabled = input.checked;
       if (LAYERS[input.dataset.layer].object) LAYERS[input.dataset.layer].object.visible = input.checked;
+      ensureMapRenderLoop();
       syncCloudStream();
       void refreshController.tick();
       void persistLayerPreferences();
@@ -5984,6 +6661,7 @@ function attachEvents() {
       if (MAPPING_LAYERS[input.dataset.mappingLayer].object) {
         MAPPING_LAYERS[input.dataset.mappingLayer].object.visible = input.checked;
       }
+      ensureMapRenderLoop();
       syncCloudStream();
       void refreshController.tick();
     });
@@ -5992,6 +6670,22 @@ function attachEvents() {
     state.showMappingPath = event.target.checked;
     updateMappingPath();
     void refreshController.tick();
+  });
+  document.getElementById("explorationPathsLayer").addEventListener("change", (event) => {
+    state.showExplorationPaths = event.target.checked;
+    updateMappingExplorationPaths();
+    syncCloudStream();
+    void refreshController.tick();
+  });
+  document.getElementById("explorationTrajectoryLayer").addEventListener("change", (event) => {
+    state.showExplorationTrajectory = event.target.checked;
+    updateMappingExplorationPaths();
+    syncCloudStream();
+    void refreshController.tick();
+  });
+  document.getElementById("explorationWaypointLayer").addEventListener("change", (event) => {
+    state.showExplorationWaypoint = event.target.checked;
+    updateExplorationWaypoint();
   });
   document.getElementById("mappingVehicleLayer").addEventListener("change", (event) => {
     state.showMappingVehicle = event.target.checked;
@@ -6085,6 +6779,7 @@ function attachEvents() {
   window.addEventListener("blur", handleJoystickBlur);
   window.addEventListener("pagehide", handlePageHide);
   document.addEventListener("visibilitychange", handleVisibilityChange);
+  attachTeleopKeyboard();
 
   const joystickSettings = document.getElementById("joystickSettings");
   const joystickToggle = document.getElementById("mappingJoystickToggle");
@@ -6094,9 +6789,11 @@ function attachEvents() {
   if (joystickDone) joystickDone.addEventListener("click", exitJoystickLayout);
 
   mapCanvas3d.addEventListener("contextmenu", (event) => event.preventDefault());
+  mapCanvas3d.addEventListener("webglcontextrestored", ensureMapRenderLoop);
   mapCanvas3d.addEventListener("wheel", (event) => {
     event.preventDefault();
     state.camera.distance = Math.max(5, Math.min(280, state.camera.distance * (event.deltaY < 0 ? 0.88 : 1.13)));
+    ensureMapRenderLoop();
   }, { passive: false });
   mapCanvas3d.addEventListener("pointerdown", (event) => {
     event.preventDefault();
@@ -6146,7 +6843,7 @@ function attachEvents() {
     const dx = point.x - state.pointer.previous.x;
     const dy = point.y - state.pointer.previous.y;
     if (state.pointer.selecting && state.selection) {
-      const hit = groundIntersection(event);
+      const hit = groundIntersection(event, state.selection.z);
       if (hit) {
         const pose = threeToRos(hit);
         state.selection.yaw = Math.atan2(pose.y - state.selection.y, pose.x - state.selection.x);
@@ -6179,6 +6876,10 @@ function attachEvents() {
 function start() {
   attachEvents();
   document.addEventListener("visibilitychange", syncCloudStream);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pauseMapRenderLoop();
+    else ensureMapRenderLoop();
+  });
   resizeAll();
   setTab("3d");
   pollState();
