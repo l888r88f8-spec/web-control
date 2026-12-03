@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(web_control_native LANGUAGES CXX)
+project(web_control_native LANGUAGES C CXX)
 
 find_package(rclcpp REQUIRED)
 find_package(ament_index_cpp REQUIRED)
