@@ -6,6 +6,9 @@ find_package(ament_index_cpp REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(dddmr_coop_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(PCL REQUIRED COMPONENTS io)
 find_package(lio_sam_hesai REQUIRED)
 find_package(keyboard_handler REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -37,13 +40,15 @@ target_link_libraries(web_control_services PUBLIC
   yaml-cpp Threads::Threads keyboard_handler::keyboard_handler ${action_msgs_TARGETS} ${diagnostic_msgs_TARGETS}
   ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS} ${sensor_msgs_TARGETS})
 
-add_executable(web_control_cpp web_control.cpp http_server.cpp scene.cpp system_status.cpp tf_tree.cpp)
+add_executable(web_control_cpp
+  web_control.cpp dual_control.cpp http_server.cpp scene.cpp system_status.cpp tf_tree.cpp)
+target_include_directories(web_control_cpp SYSTEM PRIVATE ${PCL_INCLUDE_DIRS})
 target_compile_definitions(web_control_cpp PRIVATE
   WEB_CONTROL_STATIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../static")
 target_link_libraries(web_control_cpp PRIVATE
   web_control_terrain web_control_services Boost::system ament_index_cpp::ament_index_cpp
   ${lio_sam_hesai_TARGETS} ${rcl_interfaces_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS}
-  tf2_ros::tf2_ros)
+  tf2_ros::tf2_ros ${dddmr_coop_msgs_TARGETS} ${std_srvs_TARGETS} ${PCL_LIBRARIES})
 
 include(CTest)
 if(BUILD_TESTING)

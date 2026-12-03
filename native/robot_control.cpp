@@ -313,7 +313,7 @@ public:
     group_ = std::move(group);
   }
 
-  ControlResponse command(const Json & payload)
+  ControlResponse command(const Json & payload, bool navigation_active)
   {
     const auto & throttle_raw = field(payload, "throttle");
     const auto & steering_raw = field(payload, "steering");
@@ -352,6 +352,12 @@ public:
       return result;
     }
     accepted = seq;
+    if (navigation_active) {
+      if (active) {
+        return response(409, "pause or clear navigation before using teleop");
+      }
+      return response(200, "teleop is already inactive");
+    }
     if (active) {
       active_ = twist;
       command_at_ = Clock::now();
@@ -368,6 +374,19 @@ public:
     return result;
   }
 
+  bool has_command()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_.has_value() || stop_pending_;
+  }
+
+  void release_to_navigation()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_.reset();
+    stop_pending_ = false;
+  }
+
   void shutdown()
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -375,11 +394,14 @@ public:
       return;
     }
     closed_ = true;
+    const bool send_stop = active_.has_value() || stop_pending_;
     active_.reset();
     stop_pending_ = false;
     try {
       timer_->cancel();
-      publisher_->publish(Twist{});
+      if (send_stop) {
+        publisher_->publish(Twist{});
+      }
     } catch (const std::exception & problem) {
       RCLCPP_ERROR(logger_, "failed to publish teleop stop command: %s", problem.what());
     }
@@ -467,7 +489,7 @@ public:
       parameter(node, "cancel_goal_service", std::string("/p2p_move_base/_action/cancel_goal")));
     status_subscription_ = node.create_subscription<StatusArray>(
       parameter(node, "action_status_topic", std::string("/p2p_move_base/_action/status")),
-      rclcpp::QoS(10).reliable().durability_volatile(),
+      rclcpp::QoS(1).reliable().transient_local(),
       [this](const StatusArray & message) {
         std::lock_guard<std::mutex> lock(navigation_mutex_);
         if (closed_) {
@@ -499,9 +521,6 @@ public:
       if (!payload.is_object()) {
         return response(400, "payload must be an object");
       }
-      if (path == "/api/teleop") {
-        return teleop_.command(payload);
-      }
       if (path == "/api/viewer") {
         const auto value = payload.find("viewer_id");
         const auto id = value == payload.end() ? std::string{} :
@@ -520,6 +539,11 @@ public:
       std::unique_lock<std::mutex> lock(navigation_mutex_);
       if (closed_) {
         return response(503, "robot control is closed");
+      }
+      if (path == "/api/teleop") {
+        const bool navigation_active = active_ || floor_ ||
+          phase_ == Phase::pausing || phase_ == Phase::resuming || phase_ == Phase::clearing;
+        return teleop_.command(payload, navigation_active);
       }
       if (path == "/api/initialpose") {
         const auto pose = read_pose(payload);
@@ -749,6 +773,9 @@ private:
 
   ControlResponse new_goal(const Json & payload, const std::optional<std::string> & map)
   {
+    if (teleop_.has_command()) {
+      return response(409, "release teleop before sending a navigation goal");
+    }
     if (cancel_request_ || phase_ == Phase::pausing || phase_ == Phase::resuming ||
       phase_ == Phase::clearing)
     {
@@ -765,6 +792,9 @@ private:
 
   ControlResponse resume(const std::optional<std::string> & map)
   {
+    if (teleop_.has_command()) {
+      return response(409, "release teleop before resuming navigation");
+    }
     if (cancel_request_) {
       return response(409, "navigation command in progress; try again");
     }
@@ -1032,6 +1062,9 @@ private:
     }
     last_status_stamp_ = stamp;
     const auto value = selected->status;
+    if (active_status(value)) {
+      teleop_.release_to_navigation();
+    }
     if (floor_) {
       if (terminal_status(value)) {
         floor_.reset();
@@ -1080,9 +1113,7 @@ private:
       }
       if (phase_ == Phase::pausing) {
         settle_paused();
-      } else if (phase_ == Phase::clearing ||
-        (phase_ == Phase::navigating && value != GoalStatus::STATUS_CANCELED))
-      {
+      } else if (phase_ == Phase::clearing || phase_ == Phase::navigating) {
         finish_clear();
       }
     }

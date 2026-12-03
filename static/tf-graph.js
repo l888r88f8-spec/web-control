@@ -316,11 +316,12 @@ export function buildTfGraphSvg(doc, layout, options = {}) {
   if (!layout.nodes.length && !layout.detached.length) {
     const placeholder = svgEl(doc, "text");
     placeholder.setAttribute("class", "tf-graph-placeholder");
-    placeholder.setAttribute("x", String(width / 2));
-    placeholder.setAttribute("y", String(Math.min(height / 2, 80)));
+    placeholder.setAttribute("x", "50%");
+    placeholder.setAttribute("y", "50%");
+    placeholder.setAttribute("dominant-baseline", "middle");
     placeholder.setAttribute("text-anchor", "middle");
     setText(doc, placeholder, layout.emptyMessage);
-    viewport.appendChild(placeholder);
+    svg.appendChild(placeholder);
     return { svg, viewport, edgeLayer, nodeLayer, detachedLayer, nodes: [], edges: [] };
   }
 

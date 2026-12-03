@@ -22,6 +22,8 @@ struct HttpRequest
   Query query;
   nlohmann::json body;
   std::string vehicle_session;
+  std::string host;
+  std::string origin;
 };
 
 struct HttpResponse

@@ -3,6 +3,7 @@ import { initLiquidGlass, glassMotionReduced, glassMode, onGlassModeChange, setG
 import { initTrackRefraction } from "./track-refraction.js";
 import { createSegmentedControl } from "./segmented-control.js";
 import { TfGraphView, formatTfAge } from "./tf-graph.js";
+import { createDualView } from "./dual.js";
 
 // --- Glass strength preference
 // Glass Strength is an explicit, browser-local appearance choice. It lives in
@@ -49,6 +50,67 @@ function attachGlassStrengthControl() {
   select.addEventListener("change", (event) => applyGlassStrength(event.target.value));
 }
 // --- End glass strength preference
+
+// --- Theme preference (light / dark)
+const THEME_STORAGE_KEY = "web_control.theme";
+
+function readStoredTheme() {
+  try {
+    const value = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return value === "light" || value === "dark" ? value : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function effectiveTheme(override = readStoredTheme()) {
+  if (override === "light" || override === "dark") return override;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function applyTheme(theme, persist = false) {
+  if (persist && (theme === "light" || theme === "dark")) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch (_error) {
+      // Ignore storage failures when running in restricted contexts.
+    }
+  }
+  const stored = persist ? theme : readStoredTheme();
+  if (stored === "light" || stored === "dark") {
+    document.documentElement.dataset.theme = stored;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  const active = effectiveTheme(stored);
+  const toggleBtn = document.getElementById("themeToggle");
+  if (toggleBtn) {
+    const isDark = active === "dark";
+    toggleBtn.textContent = isDark ? "☀ 浅色" : "☾ 深色";
+    toggleBtn.setAttribute("aria-pressed", String(isDark));
+    toggleBtn.title = isDark ? "当前为深色主题，点击切换浅色" : "当前为浅色主题，点击切换深色";
+  }
+}
+
+function initThemeToggle() {
+  applyTheme(readStoredTheme(), false);
+  const toggleBtn = document.getElementById("themeToggle");
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      const next = effectiveTheme() === "dark" ? "light" : "dark";
+      applyTheme(next, true);
+    });
+  }
+  if (window.matchMedia) {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", () => {
+        if (!readStoredTheme()) applyTheme(null, false);
+      });
+    }
+  }
+}
+// --- End theme preference
 
 // Map clouds use automatic height colouring by default.  Dedicated ground
 // layers opt into flat colours so ground stays visually distinct from the
@@ -176,6 +238,7 @@ const hud = document.getElementById("hud");
 const VIEWER_SESSION_KEY = "web_control_viewer_id";
 
 const SCENE_BG = 0x0b0f19;
+const WORKBENCH_MAP_BACKGROUND = 0x252c2e;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SCENE_BG);
 const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 5000);
@@ -197,6 +260,18 @@ const mappingExplorationPathGroup = new THREE.Group();
 const mappingWaypointGroup = new THREE.Group();
 const mappingVehicleGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
+const dualView = createDualView({
+  post: postJson, get: getJson, toThree: rosToThree, makeCloud: makePointCloud, marker: updateMarkerSlot,
+  vehicleModel: makeVehicleMarker, render: ensureMapRenderLoop, stop: stopTeleop,
+  onCamera: (next) => {
+    if (!next) return;
+    if (next.target) state.camera.target.copy(next.target);
+    if (Number.isFinite(next.distance)) state.camera.distance = Math.max(5, Math.min(280, next.distance));
+    if (Number.isFinite(next.pitch)) state.camera.pitch = Math.max(0.18, Math.min(1.48, next.pitch));
+    if (Number.isFinite(next.yaw)) state.camera.yaw = next.yaw;
+    ensureMapRenderLoop();
+  },
+});
 scene.add(
   layerGroup,
   pathGroup,
@@ -208,6 +283,7 @@ scene.add(
   mappingWaypointGroup,
   mappingVehicleGroup,
   perceptionWindowGroup,
+  dualView.root,
 );
 
 scene.add(new THREE.GridHelper(120, 60, 0x8aa0b4, 0x334155));
@@ -266,7 +342,16 @@ async function fetchWithTimeout(url, options) {
 
 async function getJson(url) {
   const response = await fetchWithTimeout(url, { cache: "no-store" });
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`;
+    try {
+      const data = await response.json();
+      if (data?.message) message = data.message;
+    } catch {
+      // Keep status text fallback when error body is not JSON.
+    }
+    throw new Error(message);
+  }
   return response.json();
 }
 
@@ -322,6 +407,11 @@ function jsonRequestHeaders() {
 }
 
 async function postJson(url, payload) {
+  if (state.vehicle?.active === "dual" && !payload?.robot &&
+    ["/api/teleop", "/api/initialpose", "/api/goal", "/api/navigation/pause",
+      "/api/navigation/resume", "/api/navigation/clear"].includes(url)) {
+    payload = { ...payload, robot: dualView.focus };
+  }
   const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: jsonRequestHeaders(),
@@ -705,6 +795,19 @@ function initialPoseSurfaceIntersection(event) {
 }
 
 function selectionIntersection(event) {
+  if (state.vehicle?.active === "dual") {
+    setMapPickRay(event);
+    const pickTarget = dualView.groundObject || dualView.mapObject;
+    if (pickTarget) {
+      const [hit] = raycaster.intersectObject(pickTarget, false);
+      if (hit) {
+        if (!hit.object.isPoints || hit.index === undefined) return hit.point;
+        return hit.object.localToWorld(new THREE.Vector3().fromBufferAttribute(
+          hit.object.geometry.getAttribute("position"), hit.index));
+      }
+    }
+    return groundIntersection(event, 0);
+  }
   if (state.mode === "initial") return initialPoseSurfaceIntersection(event);
   if (state.mode === "goal") return goalSurfaceIntersection(event);
   return null;
@@ -2135,7 +2238,7 @@ function showTfSelection(node) {
   const output = document.getElementById("tfSelection");
   if (!output) return;
   if (!node) {
-    output.textContent = "Select a frame to inspect its transform.";
+    output.textContent = "选择坐标系查看变换。";
     return;
   }
   const edge = node.edge;
@@ -2178,7 +2281,7 @@ function updateTfTree(data) {
   const status = document.getElementById("tfTreeStatus");
   const view = ensureTfGraphView();
   if (!data) {
-    if (status) status.textContent = "unavailable";
+    if (status) status.textContent = "暂不可用";
     if (view) {
       view.setActive(state.view === "system");
       view.update({ ok: false, status: "unavailable", trees: [], detached: [] });
@@ -2188,7 +2291,7 @@ function updateTfTree(data) {
   }
   const trees = Array.isArray(data.trees) ? data.trees : [];
   if (status) {
-    status.textContent = data.message ? data.message : `${data.frame_count} frames`;
+    status.textContent = data.message || `${data.frame_count ?? 0} 个坐标系`;
   }
   if (view) {
     view.setActive(state.view === "system");
@@ -3361,6 +3464,7 @@ const refreshController = createRefreshController({
 });
 
 function desiredCloudStream() {
+  if (state.vehicle?.active === "dual") return null;
   // Checked layers stay live even while the tab is hidden; the backend keeps
   // their subscriptions and caches so returning does not reload anything.
   if (state.view === "3d") {
@@ -3524,8 +3628,96 @@ function updateLivePose(data) {
   updateMappingPose(data && data.mapping_odom);
 }
 
+function updateDualTeleopBanner() {
+  const banner = document.getElementById("dualTeleopBanner");
+  if (!banner) return;
+  const activeNav = state.view === "3d" && mappingJoystickVisibility.requested;
+  if (!activeNav) {
+    banner.hidden = true;
+    return;
+  }
+  const isDual = state.vehicle?.active === "dual";
+  if (isDual && dualView.focus !== "diff_drive" && dualView.focus !== "ackermann") {
+    banner.hidden = true;
+    return;
+  }
+  const label = !isDual ? (state.vehicle?.active === "ackermann" ? "阿克曼车" : "差速车") :
+    (dualView.focus === "ackermann" ? "阿克曼车" : "差速车");
+  const running = isDual && dualView.mission?.status === 1;
+  banner.textContent = running ? `遥控已武装：${label}（推动摇杆将自动暂停协同任务）` : `正在遥控：${label}`;
+  banner.dataset.robot = isDual ? dualView.focus : (state.vehicle?.active || "diff_drive");
+  banner.hidden = false;
+}
+
+function updateDockControls() {
+  const dock = document.getElementById("mapDock");
+  if (!dock) return;
+  const isDual = state.vehicle?.active === "dual";
+  dock.hidden = state.view !== "3d";
+  const cameraTools = document.getElementById("mapCameraTools");
+  if (cameraTools) cameraTools.hidden = state.view === "system";
+  const workbenchMap = state.view === "mapping" || (isDual && state.view === "3d");
+  scene.background.setHex(workbenchMap ? WORKBENCH_MAP_BACKGROUND : SCENE_BG);
+  const focusGroup = document.getElementById("dockFocusGroup");
+  const focusSep = document.getElementById("dockFocusSep");
+  if (focusGroup) {
+    focusGroup.hidden = !isDual;
+    for (const btn of focusGroup.querySelectorAll("[data-dock-focus]")) {
+      btn.classList.toggle("active", btn.dataset.dockFocus === dualView.focus);
+    }
+  }
+  if (focusSep) focusSep.hidden = !isDual;
+  const modeSeg = document.getElementById("modeSegment");
+  if (modeSeg) {
+    const initBtn = modeSeg.querySelector('[data-mode="initial"]');
+    if (initBtn) initBtn.disabled = isDual && dualView.focus === "mission";
+    const goalBtn = modeSeg.querySelector('[data-mode="goal"]');
+    const missionRunning = isDual && dualView.mission?.status === 1;
+    const singleGoalBlocked = isDual && dualView.focus !== "mission" && missionRunning;
+    if (goalBtn) {
+      goalBtn.disabled = singleGoalBlocked;
+      goalBtn.title = singleGoalBlocked ? "协同任务运行中，请先暂停再向单车发点" : "";
+    }
+    if (singleGoalBlocked && state.mode === "goal") {
+      setMode("view");
+    }
+    if (!dock.hidden && modeSegmentControl) modeSegmentControl.sync();
+  }
+  updateDockConfirm();
+}
+
+function updateDockConfirm() {
+  const box = document.getElementById("dockConfirm");
+  if (!box) return;
+  const isDual = state.vehicle?.active === "dual";
+  const missionAdd = isDual && dualView.focus === "mission" && state.mode === "goal";
+  const show = state.view === "3d" && state.mode !== "view" && Boolean(state.selection) && !missionAdd;
+  box.hidden = !show;
+  if (!show) return;
+  const labelEl = document.getElementById("dockConfirmText");
+  const targetName = isDual ? (dualView.focus === "ackermann" ? "[阿克曼] " : "[差速] ") : "";
+  const verb = state.mode === "initial" ? "重定位" : "目标点";
+  if (labelEl && state.selection) {
+    labelEl.textContent = `${targetName}${verb} (${fmt(state.selection.x)}, ${fmt(state.selection.y)})`;
+  }
+}
+
 function updateStatus(data) {
   if (updateVehicleSelector(data.vehicle)) return;
+  const isDual = state.vehicle?.active === "dual";
+  document.querySelector(".app")?.classList.toggle("dual-mode", isDual);
+  if (isDual) {
+    layerGroup.visible = pathGroup.visible = vehicleGroup.visible = false;
+    const focus = dualView.focus;
+    dualView.update(data, state.view === "3d", state);
+    updateNavigationControls(data.mission?.status === 1 || focus === "mission" ?
+      null : data.vehicles?.[focus]?.navigation_control);
+    updatePublishPoseButton();
+    updateMappingJoystickToggle();
+    updateDockControls();
+    return;
+  }
+  updateDockControls();
   // Pose is applied only from the SSE snapshot/event.  A slower /api/state poll
   // must never overwrite a newer pushed pose.
   state.navigationAction = data.navigation_action || null;
@@ -3697,15 +3889,15 @@ function updateSaveMapStatus(status) {
   const running = status && status.state === "running";
   button.disabled = !status || !status.available || running;
   if (running) {
-    result.textContent = `Saving map to ${status.destination || "selected directory"} ...`;
+    result.textContent = `正在保存至${status.destination ? ` ${status.destination}` : "所选目录"}…`;
   } else if (saveMapSubmissionError) {
-    result.textContent = `Map save failed: ${saveMapSubmissionError}`;
+    result.textContent = `地图保存失败（${saveMapSubmissionError}）`;
   } else if (status && (status.state === "succeeded" || status.state === "failed")) {
-    result.textContent = status.message || (status.state === "succeeded" ? "Map saved." : "Map save failed.");
+    result.textContent = status.message || (status.state === "succeeded" ? "地图已保存。" : "地图保存失败。");
   } else {
     result.textContent = status && status.available
-      ? "Ready to save map."
-      : "Start mapping to enable saving.";
+      ? "可以保存地图。"
+      : "启动建图后可保存地图。";
   }
   if (status && status.state) {
     // Pick up a newly saved map directory the moment the export succeeds.
@@ -3879,7 +4071,7 @@ async function submitSaveMap(event) {
     pollMappingState();
   } catch (error) {
     saveMapSubmissionError = error.message;
-    document.getElementById("saveMapStatus").textContent = `Map save failed: ${saveMapSubmissionError}`;
+    document.getElementById("saveMapStatus").textContent = `地图保存失败（${saveMapSubmissionError}）`;
   }
 }
 
@@ -4887,7 +5079,14 @@ function updateManagedProcessButton(target) {
   // Hardware toggles are mounted on both pages and share one backend process,
   // so every matching button reflects the same running/pending state.
   managedProcessButtons(target).forEach((button) => {
-    button.textContent = text;
+    const processLabel = button.dataset?.processLabel;
+    if (processLabel) {
+      const actionLabel = pending === "stop" || (!pending && running) ? "停止" : "启动";
+      const label = /^[A-Za-z]/.test(processLabel) ? ` ${processLabel}` : processLabel;
+      button.textContent = pending ? `正在${actionLabel}${label}…` : actionLabel + label;
+    } else {
+      button.textContent = text;
+    }
     button.disabled = Boolean(pending);
     button.classList.toggle("start-log", !running);
     button.classList.toggle("stop-log", running);
@@ -4936,7 +5135,7 @@ function updateStatusBadge(id, value) {
   if (!element) return;
   const level = usageLevel(value);
   element.className = `system-card-status load-${level}`;
-  element.textContent = level === "waiting" ? "waiting" : level;
+  element.textContent = { waiting: "等待数据", low: "负载低", medium: "负载较高", high: "负载高" }[level];
 }
 
 function createCpuCoreRow(core) {
@@ -4969,7 +5168,7 @@ function updateCpuCores(cores) {
     if (!empty) {
       const nextEmpty = document.createElement("div");
       nextEmpty.className = "cpu-core-empty";
-      nextEmpty.textContent = "waiting for CPU sample";
+      nextEmpty.textContent = "等待 CPU 数据";
       list.appendChild(nextEmpty);
     }
     return;
@@ -4993,14 +5192,15 @@ function updateSystem(data) {
   document.getElementById("systemCpuTotal").textContent = fmtPercent(cpuTotal);
   updateMeter("systemCpuMeter", cpuTotal);
   updateStatusBadge("systemCpuStatus", cpuTotal);
-  const memory = data && data.memory ? data.memory : null;
-  const swap = data && data.swap ? data.swap : null;
-  document.getElementById("systemMemory").textContent = memory ? `${fmtPercent(memory.percent)} | ${fmtStorage(memory.used_kb)} / ${fmtStorage(memory.total_kb)}` : "--";
-  document.getElementById("systemSwap").textContent = swap ? `${fmtPercent(swap.percent)} | ${fmtStorage(swap.used_kb)} / ${fmtStorage(swap.total_kb)}` : "--";
-  updateMeter("systemMemoryMeter", memory ? memory.percent : null);
-  updateMeter("systemSwapMeter", swap ? swap.percent : null);
-  updateStatusBadge("systemMemoryStatus", memory ? memory.percent : null);
-  updateStatusBadge("systemSwapStatus", swap ? swap.percent : null);
+  for (const [name, resource] of [["Memory", data?.memory], ["Swap", data?.swap]]) {
+    const percent = resource?.percent;
+    const detail = document.getElementById(`system${name}Detail`);
+    document.getElementById(`system${name}`).textContent = fmtPercent(percent);
+    detail.hidden = !resource;
+    detail.textContent = resource ? `${fmtStorage(resource.used_kb)} / ${fmtStorage(resource.total_kb)}` : "";
+    updateMeter(`system${name}Meter`, percent);
+    updateStatusBadge(`system${name}Status`, percent);
+  }
   updateCpuCores(data && data.cpu && data.cpu.cores ? data.cpu.cores : []);
 }
 
@@ -5010,6 +5210,7 @@ function updateSelectionDisplay() {
   document.getElementById("selY").textContent = s ? fmt(s.y) : "--";
   document.getElementById("selZ").textContent = s ? fmt(s.z || 0) : "--";
   document.getElementById("selYaw").textContent = s ? fmt(s.yaw, 3) : "--";
+  updateDockConfirm();
 }
 
 function updateTargetPoseDisplay() {
@@ -5225,6 +5426,10 @@ async function sendTeleopCommand(throttle, steering, force = false) {
       client_id: teleop.clientId,
       seq,
     });
+    if (response?.pending) {
+      surfaceJoystickError(response.message || "正在等待协同任务停车后接管遥控…");
+      return true;
+    }
     if (response && response.stale) return true;
     // Concurrent requests can complete out of order.  Once a newer command has
     // been sent, an older accepted response (for example the combined stop sent
@@ -5282,11 +5487,21 @@ function ignoresTeleopKeys(target) {
   return target?.isContentEditable || target?.closest?.("input, textarea, select, dialog, #tfTree");
 }
 
+function dualTeleopAllowed() {
+  return state.view === "3d" && state.vehicle?.active === "dual" &&
+    (dualView.focus === "diff_drive" || dualView.focus === "ackermann");
+}
+
+function navTeleopAllowed() {
+  return state.view === "mapping" ||
+    (state.view === "3d" && (state.vehicle?.active !== "dual" || dualTeleopAllowed()));
+}
+
 function handleTeleopKeyDown(event) {
   if (
     !TELEOP_ARROW_KEYS.has(event.key) || event.defaultPrevented ||
     event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing ||
-    state.view !== "mapping" || !mappingJoystickVisibility.visible || document.hidden ||
+    !navTeleopAllowed() || !mappingJoystickVisibility.visible || document.hidden ||
     teleop.layoutMode || anyTeleopPointer() || ignoresTeleopKeys(event.target)
   ) return;
 
@@ -5329,14 +5544,21 @@ async function stopStickAxis(role) {
 }
 
 function sendTeleopKeepaliveStop() {
+  const activeVehicle = typeof state !== "undefined" ? state.vehicle?.active : null;
+  const session = typeof state !== "undefined" ? state.vehicle?.session : null;
+  const focus = typeof dualView !== "undefined" ? dualView.focus : null;
+  if (activeVehicle === "dual" && focus !== "diff_drive" && focus !== "ackermann") {
+    return;
+  }
   teleop.seq += 1;
   const body = JSON.stringify({
     throttle: 0,
     steering: 0,
     client_id: teleop.clientId,
     seq: teleop.seq,
+    ...(activeVehicle === "dual" ? { robot: focus } : {}),
   });
-  if (!state.vehicle?.session && navigator && typeof navigator.sendBeacon === "function") {
+  if (!session && navigator && typeof navigator.sendBeacon === "function") {
     navigator.sendBeacon("/api/teleop", body);
     return;
   }
@@ -5505,17 +5727,32 @@ const mappingJoystickVisibility = {
 };
 
 function updateMappingJoystickToggle() {
-  const button = document.getElementById("mappingJoystickToggle");
-  if (!button) return;
   const enabled = mappingJoystickVisibility.requested;
-  button.textContent = enabled ? "隐藏轮盘" : "显示轮盘";
-  button.setAttribute("aria-pressed", String(enabled));
-  button.classList.toggle("start-log", !enabled);
-  button.classList.toggle("stop-log", enabled);
+  const currentView = typeof state !== "undefined" ? state.view : null;
+  const activeVehicle = typeof state !== "undefined" ? state.vehicle?.active : null;
+  const dualAllowed = typeof dualTeleopAllowed === "function" ? dualTeleopAllowed() : false;
+  const dockAllowed = currentView === "3d" && (activeVehicle !== "dual" || dualAllowed);
+  for (const id of ["mappingJoystickToggle", "dockJoystickBtn"]) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    button.setAttribute("aria-pressed", String(enabled));
+    button.classList.toggle("active", enabled);
+    if (id === "dockJoystickBtn") {
+      button.disabled = activeVehicle === "dual" && !dockAllowed;
+      button.textContent = enabled ? "收起遥控" : "遥控";
+    } else {
+      button.textContent = enabled ? "隐藏轮盘" : "显示轮盘";
+      button.classList.toggle("start-log", !enabled);
+      button.classList.toggle("stop-log", enabled);
+    }
+  }
+  if (typeof updateDualTeleopBanner === "function") {
+    updateDualTeleopBanner();
+  }
 }
 
 function toggleMappingJoystick() {
-  if (state.view !== "mapping") return;
+  if (!navTeleopAllowed()) return;
   const visible = !mappingJoystickVisibility.requested;
   const result = setMappingJoystickVisible(visible, {
     deferReveal: pageTransition.active && pageTransition.expectsGrid,
@@ -5669,6 +5906,23 @@ function joystickViewport() {
   return document.getElementById("view3d");
 }
 
+function joystickViewportWidth(viewport) {
+  const raw = viewport?.clientWidth || 0;
+  if (!raw) return 0;
+  const app = typeof document.querySelector === "function" ? document.querySelector(".app") : null;
+  if (!app || app.classList?.contains("sidebar-collapsed") || app.classList?.contains("system-mode")) {
+    return raw;
+  }
+  if ((app.classList?.contains("dual-mode") || app.classList?.contains("mapping-mode")) &&
+      window.matchMedia?.("(max-width: 720px)").matches) {
+    return raw;
+  }
+  const panel = typeof document.getElementById === "function" ? document.getElementById("controlPanel") : null;
+  const panelWidth = panel?.offsetWidth || 0;
+  if (!panelWidth) return raw;
+  return Math.max(240, raw - panelWidth - 28);
+}
+
 function joystickContainer() {
   return document.getElementById("mappingJoystick");
 }
@@ -5741,7 +5995,7 @@ function applyJoystickLayout() {
     updateHudPlacement();
     return;
   }
-  const viewportWidth = viewport.clientWidth || 0;
+  const viewportWidth = joystickViewportWidth(viewport);
   const viewportHeight = viewport.clientHeight || 0;
   if (!viewportWidth || !viewportHeight) {
     updateHudPlacement();
@@ -5811,7 +6065,7 @@ function moveJoystickGesture(event) {
   const stick = stickElement(gesture.role);
   const viewport = joystickViewport();
   if (!stick || !viewport) return;
-  const viewportWidth = viewport.clientWidth || 0;
+  const viewportWidth = joystickViewportWidth(viewport);
   const viewportHeight = viewport.clientHeight || 0;
   const size = joystickLayout.sticks[gesture.role].size;
   const overhang = joystickResizeOverhang(gesture.role);
@@ -6211,20 +6465,22 @@ function doDeferredLayoutFlush() {
 }
 
 function handleLayoutTransitionEnd(event) {
-  // Only the app's own grid slide may end a transition early. The viewport,
-  // panel, and thumb opacity/transform fades are shorter and must never settle
-  // the longer grid animation, so transform/opacity and pseudo-element events
-  // are ignored entirely.
+  // Settle layout transitions once the floating card slide or app grid finishes.
   if (!pageTransition.active || !pageTransition.expectsGrid) return;
-  if (event.propertyName !== "grid-template-columns") return;
   if (event.pseudoElement) return;
-  if (event.target !== document.querySelector(".app")) return;
+  const appEl = document.querySelector(".app");
+  const panelEl = document.getElementById("controlPanel");
+  const appDone = event.target === appEl && event.propertyName === "grid-template-columns";
+  const panelDone = event.target === panelEl && event.propertyName === "transform";
+  if (!appDone && !panelDone) return;
   settleLayoutTransition(pageTransition.token);
 }
 
 function attachLayoutTransitionListener() {
   const appEl = document.querySelector(".app");
   if (appEl) appEl.addEventListener("transitionend", handleLayoutTransitionEnd);
+  const panelEl = document.getElementById("controlPanel");
+  if (panelEl) panelEl.addEventListener("transitionend", handleLayoutTransitionEnd);
 }
 // --- End page transition state machine
 
@@ -6320,6 +6576,7 @@ function setMode(mode) {
   if (previousMode !== mode) markGlassDrop(document.getElementById("modeSegment"));
   updatePublishPoseButton();
   updateTargetMarkers();
+  updateDockControls();
 }
 
 function focusIfInside(container, target) {
@@ -6353,10 +6610,11 @@ function setTab(tab) {
   viewSystem.setAttribute("aria-hidden", String(tab !== "system"));
 
   document.querySelector(".app").classList.toggle("system-mode", tab === "system");
+  document.querySelector(".app").classList.toggle("mapping-mode", tab === "mapping");
 
   // Leaving or entering Mapping resets the explicit opt-in. Hiding also stops
   // teleop synchronously before the layout transition starts.
-  if (tab !== "mapping" || previousTab !== "mapping") {
+  if (tab !== previousTab) {
     setMappingJoystickVisible(false);
     exitJoystickLayout();
   }
@@ -6369,10 +6627,19 @@ function setTab(tab) {
     panel.setAttribute("aria-hidden", String(!isActive));
   });
 
-  layerGroup.visible = tab === "3d";
-  pathGroup.visible = tab === "3d";
+  const dual = state.vehicle?.active === "dual";
+  document.querySelector(".app").classList.toggle("dual-mode", dual);
+  if (tab === "3d" && dual) {
+    dualView.root.visible = true;
+  } else {
+    dualView.hide();
+  }
+  updateDockControls();
+  updateMappingJoystickToggle();
+  layerGroup.visible = tab === "3d" && !dual;
+  pathGroup.visible = tab === "3d" && !dual;
   markerGroup.visible = tab === "3d";
-  vehicleGroup.visible = tab === "3d";
+  vehicleGroup.visible = tab === "3d" && !dual;
   mappingLayerGroup.visible = tab === "mapping";
   mappingPathGroup.visible = tab === "mapping";
   mappingExplorationPathGroup.visible = tab === "mapping";
@@ -6460,7 +6727,11 @@ function updatePublishPoseButton() {
   if (state.mode === "goal" && transitioning) {
     button.disabled = true;
   }
-  button.textContent = "Publish Pose";
+  if (state.vehicle?.active === "dual") {
+    button.disabled ||= dualView.focus === "mission" ||
+      (state.mode === "goal" && dualView.mission?.status === 1);
+  }
+  button.textContent = "✓ 立即下发";
 }
 
 async function publishPose() {
@@ -6476,6 +6747,9 @@ async function publishPose() {
   try {
     if (state.mode === "initial") {
       const response = await postJson("/api/initialpose", selectedPosePayload());
+      state.selection = null;
+      updateSelectionDisplay();
+      updateTargetMarkers();
       result.textContent = `${response.message} @ ${new Date(response.stamp * 1000).toLocaleTimeString()}`;
       return;
     }
@@ -6553,6 +6827,104 @@ function attachTopicLoggingEvents() {
 }
 
 function attachEvents() {
+  dualView.attach((target) => {
+    setMode(target === "mission" ? "goal" : "view");
+    if (target === "mission" && mappingJoystickVisibility.requested) {
+      setMappingJoystickVisible(false);
+    }
+    updateMappingJoystickToggle();
+    updateDockControls();
+    void pollState();
+  });
+
+  const singleSubTabs = document.getElementById("singleSubTabs");
+  if (singleSubTabs) {
+    singleSubTabs.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-single-tab]");
+      if (!btn) return;
+      const tab = btn.dataset.singleTab;
+      for (const b of singleSubTabs.querySelectorAll("[data-single-tab]")) {
+        b.classList.toggle("active", b === btn);
+      }
+      for (const pane of document.querySelectorAll("[data-single-pane]")) {
+        const active = pane.dataset.singlePane === tab;
+        pane.classList.toggle("active", active);
+        pane.hidden = !active;
+      }
+    });
+  }
+
+  document.getElementById("dockFocusGroup")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-dock-focus]");
+    if (!btn) return;
+    const target = btn.dataset.dockFocus;
+    if (dualView.focus === target) {
+      if (target === "mission" && state.mode !== "goal") setMode("goal");
+      return;
+    }
+    dualView.setFocus(target);
+  });
+
+  document.getElementById("dockCancelBtn")?.addEventListener("click", () => {
+    state.selection = null;
+    updateSelectionDisplay();
+    updateTargetMarkers();
+  });
+
+  const dockAutoPublish = document.getElementById("dockAutoPublish");
+  if (dockAutoPublish) {
+    try {
+      dockAutoPublish.checked = window.localStorage.getItem("web_control.dock.auto_publish") === "1";
+    } catch {
+      // Ignore storage read errors.
+    }
+    dockAutoPublish.addEventListener("change", () => {
+      try {
+        window.localStorage.setItem("web_control.dock.auto_publish", dockAutoPublish.checked ? "1" : "0");
+      } catch {
+        // Ignore storage write errors.
+      }
+    });
+  }
+
+  document.getElementById("mapCameraTools")?.addEventListener("click", (event) => {
+    const camBtn = event.target.closest("[data-dock-cam]");
+    if (!camBtn) return;
+    const mode = camBtn.dataset.dockCam;
+    if (mode === "top") {
+      state.camera.pitch = 1.38;
+      state.camera.yaw = -Math.PI / 2;
+      ensureMapRenderLoop();
+    } else if (mode === "iso") {
+      state.camera.pitch = 0.72;
+      state.camera.yaw = 0.85;
+      ensureMapRenderLoop();
+    } else if (mode === "fit") {
+      const isMapping = state.view === "mapping";
+      if (!isMapping && state.vehicle?.active === "dual") {
+        dualView.frameAll();
+      } else {
+        const obj = isMapping
+          ? [MAPPING_LAYERS.global_map, MAPPING_LAYERS.ground, MAPPING_LAYERS.terrain]
+            .find((layer) => layer?.enabled && layer.object?.geometry)?.object
+          : LAYERS.global_map?.object || LAYERS.mapcloud?.object || LAYERS.grid_terrain?.object;
+        if (obj?.geometry) {
+          obj.geometry.computeBoundingBox();
+          const box = obj.geometry.boundingBox;
+          if (box && !box.isEmpty()) {
+            box.getCenter(state.camera.target);
+            const size = new THREE.Vector3();
+            box.getSize(size);
+            state.camera.distance = Math.max(12, Math.min(220, Math.hypot(size.x, size.z) * 0.95));
+          }
+        } else {
+          state.camera.target.set(0, 0, 0);
+          state.camera.distance = 26;
+        }
+        ensureMapRenderLoop();
+      }
+    }
+  });
   window.addEventListener("resize", noteLayoutResize);
   document.getElementById("vehicleSelect").addEventListener("change", (event) => {
     void selectVehicle(event.target.value);
@@ -6636,12 +7008,14 @@ function attachEvents() {
   document.getElementById("pathLayer").addEventListener("change", (event) => {
     state.showPaths = event.target.checked;
     updatePaths();
+    dualView.paint(state);
     // Resuming a hidden path applies only the latest pending revision.
     void refreshController.tick();
   });
   document.getElementById("trajectoryLayer").addEventListener("change", (event) => {
     state.showTrajectory = event.target.checked;
     updatePaths();
+    dualView.paint(state);
     // Match layer toggles: stop requesting the topic while hidden and apply
     // only the latest pending revision when it is shown again.
     syncCloudStream();
@@ -6650,6 +7024,7 @@ function attachEvents() {
   document.getElementById("vehicleLayer").addEventListener("change", (event) => {
     state.showVehicle = event.target.checked;
     updateVehicleMarker();
+    dualView.paint(state);
   });
   document.getElementById("perceptionWindowLayer").addEventListener("change", (event) => {
     state.showPerceptionWindow = event.target.checked;
@@ -6784,6 +7159,8 @@ function attachEvents() {
   const joystickSettings = document.getElementById("joystickSettings");
   const joystickToggle = document.getElementById("mappingJoystickToggle");
   if (joystickToggle) joystickToggle.addEventListener("click", toggleMappingJoystick);
+  const dockJoystickBtn = document.getElementById("dockJoystickBtn");
+  if (dockJoystickBtn) dockJoystickBtn.addEventListener("click", toggleMappingJoystick);
   if (joystickSettings) joystickSettings.addEventListener("click", enterJoystickLayout);
   const joystickDone = document.getElementById("joystickDone");
   if (joystickDone) joystickDone.addEventListener("click", exitJoystickLayout);
@@ -6864,6 +7241,28 @@ function attachEvents() {
       state.pointer.touchStart.cameraDistance = state.camera.distance;
       return;
     }
+    if (event.type === "pointerup" && state.pointer.selecting && state.selection) {
+      if (state.mode === "goal" && state.vehicle?.active === "dual" && dualView.focus === "mission") {
+        dualView.push(state.selection);
+        state.selection = null;
+        updateTargetMarkers();
+        updateSelectionDisplay();
+      } else if (state.view === "3d" && document.getElementById("dockAutoPublish")?.checked) {
+        void publishPose().then(() => {
+          if (state.mode === "initial") {
+            state.selection = null;
+            updateSelectionDisplay();
+            updateTargetMarkers();
+          }
+        });
+      }
+    } else if ((event.type === "pointercancel" || event.type === "pointerleave") &&
+      state.pointer.selecting)
+    {
+      state.selection = null;
+      updateTargetMarkers();
+      updateSelectionDisplay();
+    }
     state.pointer.active = false;
     state.pointer.selecting = false;
     state.pointer.previous = null;
@@ -6874,6 +7273,7 @@ function attachEvents() {
 }
 
 function start() {
+  initThemeToggle();
   attachEvents();
   document.addEventListener("visibilitychange", syncCloudStream);
   document.addEventListener("visibilitychange", () => {

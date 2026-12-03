@@ -119,6 +119,10 @@ HttpRequest to_request(const http::request<http::string_body> & request)
   result.method.assign(request.method_string().data(), request.method_string().size());
   const auto vehicle_session = request["X-Web-Vehicle-Session"];
   result.vehicle_session.assign(vehicle_session.data(), vehicle_session.size());
+  const auto host = request[http::field::host];
+  const auto origin = request[http::field::origin];
+  result.host.assign(host.data(), host.size());
+  result.origin.assign(origin.data(), origin.size());
   const std::string target(request.target().data(), request.target().size());
   const auto delimiter = target.find('?');
   const std::string_view url(target);

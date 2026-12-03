@@ -67,7 +67,7 @@ web_control:
     recording_root: "/"                                           # Absolute root for rosbag/map directory browsing and saves
     chassis_launch_package: "hunter_base"                         # Chassis launch package
     chassis_launch_file: "hunter_base.launch.py"                  # Chassis launch file
-    chassis_launch_args: ""                                       # Extra chassis launch args
+    chassis_launch_args: "robot:=diff_drive"                      # Match the managed chassis to its ROS topics
     imu_launch_package: "fdilink_ahrs"                            # IMU launch package
     imu_launch_file: "ahrs_driver.launch.py"                      # IMU launch file
     imu_launch_args: ""                                           # Extra IMU launch args

@@ -14,6 +14,9 @@
   <depend>boost</depend>
   <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>dddmr_coop_msgs</depend>
+  <depend>libpcl-all</depend>
+  <depend>std_srvs</depend>
   <depend>keyboard_handler</depend>
   <depend>lio_sam_hesai</depend>
   <exec_depend>pgo</exec_depend>

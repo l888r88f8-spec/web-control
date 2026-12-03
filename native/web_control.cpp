@@ -1,5 +1,6 @@
 #include "catalog.hpp"
 #include "diagnostics.hpp"
+#include "dual_control.hpp"
 #include "managed_processes.hpp"
 #include "robot_control.hpp"
 #include "scene.hpp"
@@ -13,6 +14,7 @@
 #include <rcl_interfaces/srv/get_parameters.hpp>
 
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -32,10 +34,13 @@ using nlohmann::json;
 using namespace std::chrono_literals;
 using SaveMap = lio_sam_hesai::srv::SaveMapOptions;
 using GetParameters = rcl_interfaces::srv::GetParameters;
-enum class Vehicle { differential, ackermann, none };
+enum class Vehicle { differential, ackermann, dual, none };
 
 std::string vehicle_name(Vehicle vehicle)
 {
+  if (vehicle == Vehicle::dual) {
+    return "dual";
+  }
   return vehicle == Vehicle::ackermann ? "ackermann" : "diff_drive";
 }
 
@@ -51,6 +56,20 @@ rclcpp::NodeOptions vehicle_options(Vehicle vehicle)
     options.append_parameter_override("diagnostics_lidar_stats_topic",
       std::string("/ackermann/lidar/points/statistics"));
     options.append_parameter_override("diagnostics_chassis_odom_topic", std::string("/ackermann/odom"));
+  }
+  if (vehicle == Vehicle::dual) {
+    for (const auto * parameter : {"global_map_topic", "local_map_topic", "current_lidar_topic",
+        "mapcloud_topic", "mapground_topic", "obstacle_topic", "grid_terrain_topic",
+        "gpu_ground_topic", "mapping_global_map_topic", "mapping_ground_topic",
+        "exploration_frontier_topic", "exploration_terrain_topic",
+        "exploration_obstacle_topic", "exploration_gpu_ground_topic",
+        "odom_topic", "mapping_odom_topic", "mapping_path_topic", "path_topics",
+        "trajectory_topic", "probe_trajectory_topic"})
+    {
+      options.append_parameter_override(parameter, std::string{});
+    }
+    options.append_parameter_override("diagnostics_imu_topic", std::string("/web_control/unused_imu"));
+    options.append_parameter_override("teleop_cmd_vel_topic", std::string("/web_control/unused_cmd_vel"));
   }
   return options;
 }
@@ -236,6 +255,9 @@ public:
       };
 
     catalog_ = std::make_unique<Catalog>(std::move(catalog_config));
+    if (vehicle_ == Vehicle::dual) {
+      dual_ = std::make_unique<DualControl>(*this, tf_);
+    }
     diagnostics_ = std::make_unique<Diagnostics>(*this, managed_config.log_directory,
         catalog_->topic_logging_enabled());
     ManagedProcessHooks hooks;
@@ -275,6 +297,12 @@ public:
   }
 
   const rclcpp::CallbackGroup::SharedPtr & cloud_group() const {return scene_.cloud_group();}
+  void attach_dual(rclcpp::Executor & executor)
+  {
+    if (dual_) {
+      dual_->attach(executor);
+    }
+  }
 
   Vehicle requested_vehicle() const
   {
@@ -287,6 +315,9 @@ public:
     // Fence motion and publish the final zero before waiting for HTTP workers.
     // The ROS context remains valid until both executors have stopped.
     robot_.shutdown();
+    if (dual_) {
+      dual_->shutdown();
+    }
     http_.reset();
     processes_->shutdown();
     catalog_.reset();
@@ -308,6 +339,9 @@ private:
 
   std::string vehicle_switch_block() const
   {
+    if (dual_ && dual_->busy()) {
+      return "请先暂停协同任务并等待车辆停止";
+    }
     if (!vehicle_switch_available_) {
       return "当前启动配置只支持一辆车";
     }
@@ -349,10 +383,11 @@ private:
   HttpResponse select_vehicle(const json & payload)
   {
     const auto requested = payload.value("vehicle", std::string{});
-    if (requested != "diff_drive" && requested != "ackermann") {
-      return problem(400, "请选择双轮差速车或阿克曼车");
+    if (requested != "diff_drive" && requested != "ackermann" && requested != "dual") {
+      return problem(400, "请选择双轮差速车、阿克曼车或双车协同");
     }
-    const auto vehicle = requested == "ackermann" ? Vehicle::ackermann : Vehicle::differential;
+    const auto vehicle = requested == "dual" ? Vehicle::dual :
+      requested == "ackermann" ? Vehicle::ackermann : Vehicle::differential;
     if (vehicle == vehicle_) {
       return HttpResponse::json(vehicle_status());
     }
@@ -476,6 +511,32 @@ private:
     if (request.path.empty() || request.path.front() != '/') {
       return problem(400, "invalid request path");
     }
+    if (dual_) {
+      if (request.method == "POST" && !request.origin.empty() &&
+        request.origin != "http://" + request.host &&
+        request.origin != "https://" + request.host)
+      {
+        return problem(403, "cross-origin cooperative control request");
+      }
+      const bool controls_coop = request.method == "POST" && request.path != "/api/viewer";
+      if (controls_coop && (next_vehicle_ != Vehicle::none ||
+        (require_vehicle_session_ && request.vehicle_session.empty()) ||
+        (!request.vehicle_session.empty() && request.vehicle_session != vehicle_session_)))
+      {
+        return problem(409, "车辆已切换，请刷新页面");
+      }
+      if (request.path == "/api/managed/start" || request.path == "/api/managed/stop") {
+        return problem(409, "双车模式请使用车辆进程代理");
+      }
+      if (request.method == "POST" && request.path == "/api/maps/select" &&
+        (dual_->map_in_use() || dual_->busy()))
+      {
+        return problem(409, "请先停止双车定位与导航，再更换地图");
+      }
+      if (auto response = dual_->route(request, catalog_->selection())) {
+        return std::move(*response);
+      }
+    }
     if (auto response = scene_.route(request)) {
       return std::move(*response);
     }
@@ -490,6 +551,11 @@ private:
         response.update(robot_.status(catalog_->selection().name));
         response["navigation_planner"] = planner;
         response["vehicle"] = vehicle_status();
+        if (dual_) {
+          const auto selected = catalog_->selection().name;
+          response.update(dual_->state(query_value(request.query, "robot"), selected));
+          response["coop_map"] = selected.value_or("");
+        }
         std::lock_guard<std::mutex> lock(perception_mutex_);
         response["perception_window"] = perception_;
         return HttpResponse::json(std::move(response));
@@ -648,6 +714,7 @@ private:
   Scene scene_;
   std::atomic_bool stopping_{false};
   RobotControl robot_;
+  std::unique_ptr<DualControl> dual_;
   SystemStatus system_;
   fs::path static_dir_;
   std::mutex lifecycle_mutex_;
@@ -674,6 +741,7 @@ std::pair<Vehicle, bool> run_vehicle(Vehicle vehicle, bool switched, const sigse
   rclcpp::executors::MultiThreadedExecutor state_executor(rclcpp::ExecutorOptions(), 2);
   rclcpp::executors::SingleThreadedExecutor cloud_executor;
   state_executor.add_node(node);
+  node->attach_dual(state_executor);
   cloud_executor.add_callback_group(node->cloud_group(), node->get_node_base_interface());
   std::atomic_bool executor_failed{false};
   const auto spin = [&](rclcpp::Executor & executor) {
@@ -748,6 +816,10 @@ int main(int argc, char ** argv) try
 
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
   auto vehicle = web_control::Vehicle::differential;
+  const auto app_args = rclcpp::remove_ros_arguments(argc, argv);
+  if (std::find(app_args.begin(), app_args.end(), "--dual") != app_args.end()) {
+    vehicle = web_control::Vehicle::dual;
+  }
   bool failed = false;
   bool switched = false;
   while (vehicle != web_control::Vehicle::none && !failed && rclcpp::ok()) {

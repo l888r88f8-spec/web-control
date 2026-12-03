@@ -13,13 +13,53 @@
     <main class="app">
       <section class="stage">
         <div id="viewTabs" class="tabs sliding-tabs" data-active="3d">
-          <button id="tab3dMap" class="tab active" type="button">Navigation</button>
-          <button id="tabMapping" class="tab" type="button">Mapping</button>
-          <button id="tabSystem" class="tab" type="button">System</button>
+          <button id="tab3dMap" class="tab active" type="button">导航</button>
+          <button id="tabMapping" class="tab" type="button">建图</button>
+          <button id="tabSystem" class="tab" type="button">系统</button>
         </div>
         <div id="view3d" class="viewport active">
           <canvas id="mapCanvas3d"></canvas>
           <div class="hud" id="hud">3D map ready</div>
+          <div id="coopHudBar" class="coop-hud-bar" hidden aria-label="双车快捷状态与急停">
+            <span id="coopHudMissionState" class="coop-status-pill">待开始</span>
+            <span id="coopHudProgress" class="coop-hud-progress">0/0</span>
+            <button id="coopHudEmergency" class="coop-hud-btn is-danger" type="button">急停</button>
+          </div>
+          <div id="dualTeleopBanner" class="coop-teleop-banner" hidden role="status" aria-live="polite"></div>
+          <div id="mapCameraTools" class="map-camera-tools" hidden role="group" aria-label="地图视角">
+            <button class="dock-btn" type="button" data-dock-cam="top" title="垂直俯视地图">俯视</button>
+            <button class="dock-btn" type="button" data-dock-cam="iso" title="倾斜查看三维地图">3D</button>
+            <button class="dock-btn" type="button" data-dock-cam="fit" title="居中显示全图">全景</button>
+          </div>
+          <div id="mapDock" class="map-dock" hidden aria-label="画布快捷操作坞">
+            <div id="dockConfirm" class="dock-confirm" hidden role="region" aria-label="确认打点">
+              <span id="dockConfirmText" class="dock-confirm-text">已选点位</span>
+              <span class="sr-only" aria-hidden="true">
+                <span id="selX">--</span><span id="selY">--</span><span id="selZ">--</span><span id="selYaw">--</span>
+              </span>
+              <button id="publishPose" class="dock-btn is-primary" type="button" disabled>✓ 立即下发</button>
+              <button id="dockCancelBtn" class="dock-btn" type="button">✕ 取消</button>
+            </div>
+            <div class="dock-pill">
+              <div id="dockFocusGroup" class="dock-group" hidden role="group" aria-label="控制对象">
+                <button class="dock-btn active" type="button" data-dock-focus="diff_drive">差速</button>
+                <button class="dock-btn" type="button" data-dock-focus="ackermann">阿克曼</button>
+                <button class="dock-btn" type="button" data-dock-focus="mission">协同</button>
+              </div>
+              <span id="dockFocusSep" class="dock-sep" hidden aria-hidden="true"></span>
+              <div id="modeSegment" class="segmented dock-mode-seg" data-active="view">
+                <button class="mode active" data-mode="view" type="button">看图</button>
+                <button class="mode" data-mode="initial" type="button">重定位</button>
+                <button class="mode" data-mode="goal" type="button">发点</button>
+              </div>
+              <label class="dock-check" title="在地图拖拽朝向松手后自动下发">
+                <input id="dockAutoPublish" type="checkbox">
+                <span>直发</span>
+              </label>
+              <span class="dock-sep" aria-hidden="true"></span>
+              <button id="dockJoystickBtn" class="dock-btn" type="button" aria-pressed="false" aria-controls="mappingJoystick">遥控</button>
+            </div>
+          </div>
           <div id="mappingJoystick" class="joystick" hidden inert aria-hidden="true">
             <div id="throttleStick" class="joystick-stick" data-role="throttle">
               <button id="throttleMoveHandle" class="joystick-move-handle" type="button" aria-label="Move throttle joystick"></button>
@@ -50,55 +90,49 @@
         </div>
         <div id="viewSystem" class="viewport system-viewport">
           <div class="system-board">
-            <section class="system-summary">
+            <header class="system-page-head">
+              <h1>系统状态</h1>
+              <nav id="systemSections" class="system-section-links" aria-label="系统页面分区">
+                <a href="#systemDiagnostics">运行诊断</a>
+                <a href="#systemTransforms">坐标系</a>
+                <a href="#systemLogs">历史日志</a>
+              </nav>
+            </header>
+            <div class="dual-context-notice" role="note">运行诊断和历史日志显示本机数据，TF 坐标系可查看两车。</div>
+            <section class="system-summary" aria-label="本机资源">
               <article class="system-card cpu-card">
                 <div class="system-card-top">
                   <span>CPU</span>
-                  <em id="systemCpuStatus" class="system-card-status">waiting</em>
+                  <em id="systemCpuStatus" class="system-card-status">等待数据</em>
                 </div>
                 <strong id="systemCpuTotal">--</strong>
-                <div class="system-meter"><div id="systemCpuMeter" class="system-meter-fill"></div></div>
+                <div class="system-meter" aria-hidden="true"><div id="systemCpuMeter" class="system-meter-fill"></div></div>
               </article>
               <article class="system-card memory-card">
                 <div class="system-card-top">
-                  <span>Memory</span>
-                  <em id="systemMemoryStatus" class="system-card-status">waiting</em>
+                  <span>内存</span>
+                  <em id="systemMemoryStatus" class="system-card-status">等待数据</em>
                 </div>
                 <strong id="systemMemory">--</strong>
-                <div class="system-meter"><div id="systemMemoryMeter" class="system-meter-fill"></div></div>
+                <span id="systemMemoryDetail" class="system-resource-detail" hidden></span>
+                <div class="system-meter" aria-hidden="true"><div id="systemMemoryMeter" class="system-meter-fill"></div></div>
               </article>
               <article class="system-card swap-card">
                 <div class="system-card-top">
-                  <span>Swap</span>
-                  <em id="systemSwapStatus" class="system-card-status">waiting</em>
+                  <span>交换空间</span>
+                  <em id="systemSwapStatus" class="system-card-status">等待数据</em>
                 </div>
                 <strong id="systemSwap">--</strong>
-                <div class="system-meter"><div id="systemSwapMeter" class="system-meter-fill"></div></div>
+                <span id="systemSwapDetail" class="system-resource-detail" hidden></span>
+                <div class="system-meter" aria-hidden="true"><div id="systemSwapMeter" class="system-meter-fill"></div></div>
               </article>
             </section>
-            <section class="system-diagnostics-panel" aria-labelledby="diagnosticsTitle">
+            <section id="systemDiagnostics" class="system-diagnostics-panel" aria-labelledby="diagnosticsTitle" tabindex="-1">
               <div class="system-panel-head">
-                <h2 id="diagnosticsTitle">话题与运动</h2>
-                <span id="diagnosticsStatus" class="system-panel-status" role="status" aria-live="polite">waiting</span>
+                <h2 id="diagnosticsTitle">运行诊断</h2>
+                <span id="diagnosticsStatus" class="system-panel-status" role="status" aria-live="polite">等待数据</span>
               </div>
-              <div class="diagnostics-table-wrap">
-                <table class="diagnostics-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">话题</th>
-                      <th scope="col">类型</th>
-                      <th scope="col">发布者</th>
-                      <th scope="col">频率（来源）</th>
-                      <th scope="col">最后数据</th>
-                      <th scope="col">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody id="diagnosticsTopics">
-                    <tr><td colspan="6" class="diagnostics-empty">等待诊断数据...</td></tr>
-                  </tbody>
-                </table>
-              </div>
-              <div class="diagnostics-motion" aria-label="Wheel odometry motion state">
+              <div class="diagnostics-motion" aria-label="轮速里程计运动状态">
                 <div class="diagnostics-motion-main">
                   <span id="diagnosticsMotionState" class="diagnostics-motion-state">未知</span>
                   <span id="diagnosticsMotionSource" class="diagnostics-motion-source">来源 --</span>
@@ -111,55 +145,75 @@
                 <p id="diagnosticsValidity" class="diagnostics-validity">轮速估计：未收到底盘里程计</p>
                 <p id="diagnosticsImu" class="diagnostics-imu">IMU 辅助观察 --</p>
               </div>
+              <details class="system-topic-details">
+                <summary>话题诊断详情</summary>
+                <div class="diagnostics-table-wrap" role="region" aria-label="话题诊断表" tabindex="0">
+                  <table class="diagnostics-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">话题</th>
+                        <th scope="col">类型</th>
+                        <th scope="col">发布者</th>
+                        <th scope="col">频率（来源）</th>
+                        <th scope="col">最后数据</th>
+                        <th scope="col">状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="diagnosticsTopics">
+                      <tr><td colspan="6" class="diagnostics-empty">等待诊断数据…</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </details>
             </section>
-            <section class="system-tf-panel" aria-labelledby="tfTreeTitle">
+            <section id="systemTransforms" class="system-tf-panel" aria-labelledby="tfTreeTitle" tabindex="-1">
               <div class="system-panel-head">
-                <h2 id="tfTreeTitle">TF Tree</h2>
+                <h2 id="tfTreeTitle">TF 坐标系</h2>
                 <div class="system-panel-actions">
-                  <span id="tfTreeStatus" class="system-panel-status" role="status" aria-live="polite">waiting</span>
-                  <div class="tf-toolbar" role="group" aria-label="TF graph controls">
-                    <button id="tfTreeZoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
-                    <button id="tfTreeZoomIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
-                    <button id="tfTreeFit" type="button" aria-label="Fit graph to view" title="Fit graph">Fit</button>
-                    <button id="tfTreeRefresh" type="button">Refresh</button>
+                  <span id="tfTreeStatus" class="system-panel-status" role="status" aria-live="polite">等待数据</span>
+                  <div class="tf-toolbar" role="group" aria-label="坐标系视图">
+                    <button id="tfTreeZoomOut" type="button" aria-label="缩小" title="缩小">−</button>
+                    <button id="tfTreeZoomIn" type="button" aria-label="放大" title="放大">+</button>
+                    <button id="tfTreeFit" type="button">全览</button>
+                    <button id="tfTreeRefresh" type="button">刷新</button>
                   </div>
                 </div>
               </div>
-              <div id="tfTree" class="tf-graph" role="application" aria-label="TF frame graph" tabindex="0"></div>
-              <p id="tfSelection" class="tf-selection" role="status" aria-live="polite">Select a frame to inspect its transform.</p>
+              <div id="tfTree" class="tf-graph" role="application" aria-label="TF 坐标系关系图" tabindex="0"></div>
+              <p id="tfSelection" class="tf-selection" role="status" aria-live="polite">选择坐标系查看变换。</p>
               <div id="tfDetached" class="tf-detached" hidden></div>
             </section>
-            <section class="system-logs-panel" aria-labelledby="savedLogsTitle">
+            <section id="systemLogs" class="system-logs-panel" aria-labelledby="savedLogsTitle" tabindex="-1">
               <div class="system-panel-head">
-                <h2 id="savedLogsTitle">Saved Logs</h2>
-                <div class="system-panel-actions">
-                  <span id="savedLogStatus" class="system-panel-status" role="status" aria-live="polite">Select a target.</span>
-                  <button id="savedLogRefresh" type="button">Refresh</button>
-                  <button id="savedLogView" type="button">View tail</button>
-                  <a id="savedLogDownload" class="saved-log-download" href="#" download>Download</a>
-                </div>
+                <h2 id="savedLogsTitle">历史日志</h2>
+                <span id="savedLogStatus" class="system-panel-status" role="status" aria-live="polite">选择进程</span>
               </div>
               <div class="saved-log-pickers">
-                <label for="savedLogTarget" class="saved-log-field">Target</label>
+                <label for="savedLogTarget" class="saved-log-field">进程</label>
                 <select id="savedLogTarget">
-                  <option value="chassis">hunter</option>
+                  <option value="chassis">底盘</option>
                   <option value="imu">IMU</option>
-                  <option value="lidar">Lidar</option>
-                  <option value="localization">Localization</option>
-                  <option value="navigation">Navigation</option>
-                  <option value="mapping">Mapping</option>
-                  <option value="exploration">Exploration</option>
+                  <option value="lidar">雷达</option>
+                  <option value="localization">定位</option>
+                  <option value="navigation">导航</option>
+                  <option value="mapping">建图</option>
+                  <option value="exploration">探索</option>
                   <option value="diagnostics">话题与运动日志</option>
                 </select>
-                <label for="savedLogSession" class="saved-log-field">Run</label>
+                <label for="savedLogSession" class="saved-log-field">记录</label>
                 <select id="savedLogSession"></select>
+              </div>
+              <div class="system-panel-actions">
+                <button id="savedLogRefresh" type="button">刷新</button>
+                <button id="savedLogView" type="button">查看末尾</button>
+                <a id="savedLogDownload" class="saved-log-download" href="#" download>下载</a>
               </div>
               <pre id="savedLogTail" class="saved-log-tail"></pre>
             </section>
             <details class="system-secondary">
-              <summary>Preferences &amp; CPU cores</summary>
+              <summary>各核心负载</summary>
               <div class="system-secondary-body">
-                <section class="system-preference-panel" aria-labelledby="glassStrengthTitle">
+                <section class="system-preference-panel" hidden aria-labelledby="glassStrengthTitle">
                   <h2 id="glassStrengthTitle">Glass Strength</h2>
                   <div class="system-preference-row">
                     <label for="glassStrength" class="system-preference-caption">Strength</label>
@@ -172,7 +226,7 @@
                   <p id="glassStrengthNote" class="system-preference-note">Saved in this browser. Full is the default.</p>
                 </section>
                 <section class="cpu-core-panel">
-                  <h2>CPU Cores</h2>
+                  <h2>CPU 核心</h2>
                   <div id="systemCpuCores" class="cpu-core-list"></div>
                 </section>
               </div>
@@ -186,9 +240,18 @@
       </section>
 
       <aside id="controlPanel" class="panel">
-        <header>
-          <h1>JLU</h1>
-          <div class="header-status">
+        <header class="panel-header">
+          <div class="panel-brand-row">
+            <div class="panel-brand">
+              <h1>JLU</h1>
+              <span class="panel-subtitle">机器人控制台</span>
+            </div>
+            <div class="panel-brand-actions">
+              <button id="themeToggle" class="theme-toggle-btn" type="button" aria-label="切换浅色或深色主题" title="切换界面明暗主题">☾ 深色</button>
+              <div id="serverState" class="pill waiting">waiting</div>
+            </div>
+          </div>
+          <div class="panel-telemetry-row">
             <div id="performanceStatus" class="pill performance">
               <span id="latencyStatus" class="performance-metric latency is-idle" role="status" aria-live="off" aria-label="Backend latency unavailable" title="Browser-to-backend HTTP round-trip time">
                 <span id="latencyValue" class="performance-value">--</span>
@@ -200,59 +263,230 @@
               </span>
             </div>
             <div id="viewerCount" class="pill viewers">0 watching</div>
-            <div id="serverState" class="pill waiting">waiting</div>
           </div>
         </header>
 
-        <div class="map-mode-picker">
-          <label for="vehicleSelect">当前车辆</label>
-          <select id="vehicleSelect" disabled aria-describedby="vehicleStatus">
-            <option value="diff_drive">双轮差速车</option>
-            <option value="ackermann">阿克曼车</option>
-          </select>
-        </div>
-        <p id="vehicleStatus" class="map-note" role="status" aria-live="polite" hidden></p>
-
-        <div class="panel-views">
-        <div id="navigationSidebar" class="panel-view active" data-panel="navigation">
-        <section>
-          <h2>Mode</h2>
-          <div id="modeSegment" class="segmented" data-active="view">
-            <button class="mode active" data-mode="view" type="button">View</button>
-            <button class="mode" data-mode="initial" type="button">Initial Pose</button>
-            <button class="mode" data-mode="goal" type="button">Goal</button>
-          </div>
-        </section>
-
-        <section class="compact-card">
-          <h2>Map</h2>
-          <div class="map-picker">
-            <select id="mapSelect" aria-label="Selected map" disabled></select>
-            <button id="refreshMaps" type="button">Refresh</button>
-          </div>
-          <div class="map-mode-picker">
-            <label for="mapMode">加载方式</label>
-            <select id="mapMode" aria-label="地图加载方式" disabled>
-              <option value="auto">自动（有分块优先）</option>
-              <option value="tiled">分块</option>
-              <option value="global">全局</option>
+        <div class="pinned-top-bar">
+          <div class="pinned-row">
+            <label for="vehicleSelect">车型</label>
+            <select id="vehicleSelect" disabled aria-describedby="vehicleStatus">
+              <option value="diff_drive">双轮差速车</option>
+              <option value="ackermann">阿克曼车</option>
+              <option value="dual">双车协同</option>
             </select>
           </div>
-          <button id="autoRelocalizationToggle" class="map-auto-relocalization start-log" type="button" aria-pressed="false" disabled>开启自动重定位</button>
+          <div class="pinned-row pinned-map-row">
+            <label for="mapSelect">地图</label>
+            <select id="mapSelect" aria-label="Selected map" disabled></select>
+            <button id="refreshMaps" class="coop-mini-btn" type="button">刷新</button>
+          </div>
+          <details class="compact-details single-only">
+            <summary>地图加载与重定位选项</summary>
+            <div class="compact-details-body">
+              <div class="map-mode-picker">
+                <label for="mapMode">加载方式</label>
+                <select id="mapMode" aria-label="地图加载方式" disabled>
+                  <option value="auto">自动（有分块优先）</option>
+                  <option value="tiled">分块</option>
+                  <option value="global">全局</option>
+                </select>
+              </div>
+              <button id="autoRelocalizationToggle" class="map-auto-relocalization start-log" type="button" aria-pressed="false" disabled>开启自动重定位</button>
+            </div>
+          </details>
+          <p id="vehicleStatus" class="map-note" role="status" aria-live="polite" hidden></p>
           <p id="mapWarning" class="map-warning" role="status" hidden></p>
           <p id="mapStatus" class="result" role="status" aria-live="polite" hidden></p>
           <p id="mapLockNote" class="map-note" hidden></p>
+        </div>
+
+        <section id="dualControls" class="coop-controls" aria-label="双车协同" hidden>
+          <select id="coopFocus" hidden aria-label="控制对象">
+            <option value="diff_drive">差速车</option>
+            <option value="ackermann">阿克曼车</option>
+            <option value="mission">协同任务打点</option>
+          </select>
+          <div id="dualSubTabs" class="sidebar-subtabs" role="tablist" aria-label="双车功能区">
+            <button class="subtab-btn active" type="button" data-dual-tab="mission">任务</button>
+            <button class="subtab-btn" type="button" data-dual-tab="processes">启停</button>
+            <button class="subtab-btn" type="button" data-dual-tab="layers">图层</button>
+          </div>
+
+          <div class="dual-tab-pane active" data-dual-pane="mission">
+            <div id="coopMiniStrip" class="coop-mini-strip">
+              <button class="coop-mini-row is-diff" type="button" data-mini-focus="diff_drive" aria-pressed="false" title="聚焦差速车">
+                <span class="coop-dot" aria-hidden="true"></span>
+                <strong>差速车</strong>
+                <span class="coop-mini-status" data-mini-status>离线</span>
+              </button>
+              <button class="coop-mini-row is-acker" type="button" data-mini-focus="ackermann" aria-pressed="false" title="聚焦阿克曼车">
+                <span class="coop-dot" aria-hidden="true"></span>
+                <strong>阿克曼车</strong>
+                <span class="coop-mini-status" data-mini-status>离线</span>
+              </button>
+            </div>
+            <div id="coopLockedBanner" class="coop-locked-banner" hidden></div>
+            <details class="coop-telemetry">
+              <summary>车辆数据</summary>
+              <div class="coop-mini-details" data-mini-details="diff_drive">
+                <strong>差速车</strong>
+                <span data-mini-pose>--</span>
+                <span class="coop-mini-meta" data-mini-meta>--</span>
+              </div>
+              <div class="coop-mini-details" data-mini-details="ackermann">
+                <strong>阿克曼车</strong>
+                <span data-mini-pose>--</span>
+                <span class="coop-mini-meta" data-mini-meta>--</span>
+              </div>
+            </details>
+            <div id="coopSingleNavBar" class="coop-single-nav" hidden>
+              <div class="coop-single-nav-head">
+                <span id="coopSingleNavLabel" class="coop-single-nav-title">单车控制 · 差速车</span>
+                <span id="coopSingleNavState" class="coop-badge">空闲</span>
+              </div>
+              <div class="coop-single-nav-actions">
+                <button id="coopSingleNavPrimary" class="coop-mini-btn" type="button" disabled>暂停单车</button>
+                <button id="coopSingleNavClear" class="coop-mini-btn is-bad" type="button" disabled>清除目标</button>
+              </div>
+            </div>
+            <div class="coop-card coop-mission-card">
+              <div class="coop-card-head">
+                <div class="coop-title-wrap">
+                  <h3>协同任务</h3>
+                  <span id="coopMissionStatus" class="coop-status-pill">待开始</span>
+                </div>
+              </div>
+              <ol id="coopDraft" class="coop-list"></ol>
+              <p id="coopDraftEmpty" class="coop-empty">底部选“协同 → 发点”后，在地图点击即可加点。</p>
+              <ul id="coopTasks" class="coop-list"></ul>
+              <button id="coopPrimaryAction" class="coop-btn is-primary coop-primary-wide" type="button">下发并开始</button>
+              <div class="coop-secondary-row">
+                <button class="coop-mini-btn" type="button" data-coop-command="queue">仅入队</button>
+                <button class="coop-mini-btn is-bad" type="button" data-coop-command="cancel">取消任务</button>
+                <button id="coopClearAll" class="coop-mini-btn" type="button">清空</button>
+              </div>
+              <details class="coop-template-box">
+                <summary>路线模板</summary>
+                <div class="coop-template-row">
+                  <select id="coopTemplateSelect" aria-label="路线模板">
+                    <option value="">选择模板</option>
+                  </select>
+                  <button id="coopTemplateLoad" class="coop-mini-btn" type="button">载入</button>
+                  <button id="coopTemplateSave" class="coop-mini-btn" type="button">保存</button>
+                  <button id="coopTemplateDelete" class="coop-mini-btn" type="button">删除</button>
+                </div>
+              </details>
+              <details class="coop-drill-box">
+                <summary>⚡ 故障接管演练</summary>
+                <div class="coop-drill-actions">
+                  <button class="coop-btn is-warn" type="button" data-coop-takeover="diff_drive">接管差速车</button>
+                  <button class="coop-btn is-warn" type="button" data-coop-takeover="ackermann">接管阿克曼车</button>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <div class="dual-tab-pane" data-dual-pane="processes" hidden>
+            <div class="coop-launch-opts">
+              <label for="coopPlannerSelect">规划器</label>
+              <select id="coopPlannerSelect" aria-label="双车全局规划器">
+                <option value="grid">Grid</option>
+                <option value="original">原全局</option>
+              </select>
+              <label class="coop-sim-check" title="拉起车端定位与导航时是否启用仿真时间 use_sim">
+                <input id="coopUseSim" type="checkbox">
+                <span>仿真</span>
+              </label>
+            </div>
+            <div id="coopMapMismatchBanner" class="coop-warn-banner" role="status" hidden></div>
+            <div class="coop-actions coop-boot-bar">
+              <button id="coopStartBoth" class="coop-btn is-good" type="button">一键启双车</button>
+              <button id="coopStopBoth" class="coop-btn is-bad" type="button">一键停双车</button>
+            </div>
+            <div id="coopVehicles" class="coop-vehicles"></div>
+          </div>
+
+          <div class="dual-tab-pane" data-dual-pane="layers" hidden>
+            <div class="coop-card">
+              <div class="coop-card-head">
+                <h3>3D 图层显示</h3>
+                <button id="coopResetView" class="coop-mini-btn" type="button">全景居中</button>
+              </div>
+              <div class="coop-layer-list">
+                <label><input id="dualPriorMapLayer" type="checkbox" checked> 先验点云地图</label>
+                <label><input id="dualPathLayer" type="checkbox" checked> 双车规划路径</label>
+                <label><input id="dualTrajectoryLayer" type="checkbox" checked> 预测轨迹</label>
+                <label><input id="dualVehicleLayer" type="checkbox" checked> 车辆模型与标牌</label>
+                <label><input id="dualExternalObsLayer" type="checkbox" checked> 互避外部障碍</label>
+              </div>
+            </div>
+          </div>
+
+          <p id="coopFeedback" class="coop-feedback" role="status" aria-live="polite"></p>
+          <dialog id="coopLogs" aria-labelledby="coopLogTitle">
+            <div class="coop-dialog-head">
+              <h3 id="coopLogTitle">终端日志</h3>
+              <div class="coop-dialog-tools">
+                <label class="coop-log-filter"><input id="coopLogWarnOnly" type="checkbox"> 仅 WARN/ERROR</label>
+                <button id="coopLogRefresh" class="coop-mini-btn" type="button">刷新</button>
+                <button id="coopLogCopy" class="coop-mini-btn" type="button">复制</button>
+                <form method="dialog"><button class="coop-mini-btn" type="submit">关闭</button></form>
+              </div>
+            </div>
+            <pre id="coopLogText"></pre>
+          </dialog>
         </section>
 
-        <section class="startup-card">
-          <h2>Startup</h2>
+        <div class="panel-views">
+        <div id="navigationSidebar" class="panel-view active" data-panel="navigation">
+        <div id="singleSubTabs" class="sidebar-subtabs single-only" role="tablist" aria-label="单车功能区">
+          <button class="subtab-btn active" type="button" data-single-tab="control">运行</button>
+          <button class="subtab-btn" type="button" data-single-tab="startup">启停</button>
+          <button class="subtab-btn" type="button" data-single-tab="inspect">日志与图层</button>
+        </div>
+
+        <div class="single-tab-pane active" data-single-pane="control">
+        <section class="compact-card">
+          <h2>定位与实时位姿</h2>
+          <div id="navigationReady" class="readiness waiting" role="status">等待定位</div>
+          <p id="plannerResult" class="planner-result" role="status">暂无规划结果</p>
+          <time id="plannerResultTime" class="planner-result-time" hidden></time>
+          <dl class="metrics metric-grid-pose">
+            <div class="metric-tile"><dt>X</dt><dd id="poseX">--</dd></div>
+            <div class="metric-tile"><dt>Y</dt><dd id="poseY">--</dd></div>
+            <div class="metric-tile"><dt>Z</dt><dd id="poseZ">--</dd></div>
+            <div class="metric-tile"><dt>Yaw</dt><dd id="poseYaw">--</dd></div>
+            <div class="metric-tile is-wide"><dt>延迟</dt><dd id="odomAge">--</dd></div>
+          </dl>
+        </section>
+
+        <section class="compact-card">
+          <h2>目标与执行</h2>
+          <dl class="metrics metric-grid-2">
+            <div class="metric-tile"><dt>X</dt><dd id="goalX">--</dd></div>
+            <div class="metric-tile"><dt>Y</dt><dd id="goalY">--</dd></div>
+            <div class="metric-tile"><dt>Z</dt><dd id="goalZ">--</dd></div>
+            <div class="metric-tile"><dt>Yaw</dt><dd id="goalYaw">--</dd></div>
+          </dl>
+          <div class="actions compact-actions">
+            <button id="navigationPrimary" type="button" disabled>暂停导航</button>
+            <button id="navigationClear" type="button" disabled>清除目标</button>
+          </div>
+          <p id="navigationControlState" class="result" role="status" aria-live="polite">空闲</p>
+          <p id="publishResult" class="result">可在底部操作坞选择“重定位”或“发点”。</p>
+        </section>
+        </div>
+
+        <div class="single-tab-pane" data-single-pane="startup" hidden>
+        <section class="startup-card single-only">
+          <h2>节点启停</h2>
           <div class="actions process-controls">
-            <button class="start-log" data-managed-target="chassis" type="button" aria-pressed="false">Start hunter</button>
-            <button class="start-log" data-managed-target="imu" type="button" aria-pressed="false">Start IMU</button>
-            <button class="start-log" data-managed-target="lidar" type="button" aria-pressed="false">Start Lidar</button>
-            <button id="localizationProcessToggle" class="start-log" data-managed-target="localization" type="button" aria-pressed="false">Start Localization</button>
-            <button id="navigationProcessToggle" class="start-log" data-managed-target="navigation" type="button" aria-pressed="false">Start Navigation</button>
-            <button id="navigationTopicLoggingToggle" class="start-log topic-logging-toggle" data-topic-logging-toggle type="button" aria-pressed="false" disabled>开始记录话题</button>
+            <button class="start-log" data-managed-target="chassis" type="button" aria-pressed="false">启动底盘</button>
+            <button class="start-log" data-managed-target="imu" type="button" aria-pressed="false">启动 IMU</button>
+            <button class="start-log" data-managed-target="lidar" type="button" aria-pressed="false">启动雷达</button>
+            <button id="localizationProcessToggle" class="start-log" data-managed-target="localization" type="button" aria-pressed="false">启动定位</button>
+            <button id="navigationProcessToggle" class="start-log" data-managed-target="navigation" type="button" aria-pressed="false">启动导航</button>
+            <button id="navigationTopicLoggingToggle" class="start-log topic-logging-toggle" data-topic-logging-toggle type="button" aria-pressed="false" disabled>记录话题</button>
           </div>
           <div class="map-mode-picker">
             <label for="navigationPlanner">全局规划器</label>
@@ -266,61 +500,21 @@
             <span class="rate-chip" data-diagnostics-chip="lidar">Lidar --</span>
           </div>
           <p id="navigationTopicLoggingState" class="topic-logging-state" data-topic-logging-state role="status" aria-live="polite" hidden></p>
-          <div id="navigationReady" class="readiness waiting" role="status">等待定位</div>
           <details id="plannerReadinessDetails" class="planner-details" hidden>
             <summary>规划器状态详情</summary>
             <div id="plannerReadinessDetail"></div>
           </details>
-          <p id="plannerResult" class="planner-result" role="status">暂无规划结果</p>
-          <time id="plannerResultTime" class="planner-result-time" hidden></time>
           <details id="plannerResultDetails" class="planner-details" hidden>
             <summary>规划结果详情</summary>
             <div id="plannerResultDetail"></div>
           </details>
           <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
         </section>
+        </div>
 
-        <section class="compact-card">
-          <h2>Current Pose</h2>
-          <dl class="metrics">
-            <dt>x</dt><dd id="poseX">--</dd>
-            <dt>y</dt><dd id="poseY">--</dd>
-            <dt>z</dt><dd id="poseZ">--</dd>
-            <dt>yaw</dt><dd id="poseYaw">--</dd>
-            <dt>odom age</dt><dd id="odomAge">--</dd>
-          </dl>
-        </section>
+        <div class="single-tab-pane" data-single-pane="inspect" hidden>
 
-        <section class="compact-card">
-          <h2>Target Pose</h2>
-          <dl class="metrics">
-            <dt>x</dt><dd id="goalX">--</dd>
-            <dt>y</dt><dd id="goalY">--</dd>
-            <dt>z</dt><dd id="goalZ">--</dd>
-            <dt>yaw</dt><dd id="goalYaw">--</dd>
-          </dl>
-          <div class="actions compact-actions">
-            <button id="navigationPrimary" type="button" disabled>Pause Navigation</button>
-            <button id="navigationClear" type="button" disabled>Clear Goal</button>
-          </div>
-          <p id="navigationControlState" class="result" role="status" aria-live="polite">Idle</p>
-        </section>
-
-        <section class="compact-card">
-          <h2>Selection</h2>
-          <dl class="metrics">
-            <dt>x</dt><dd id="selX">--</dd>
-            <dt>y</dt><dd id="selY">--</dd>
-            <dt>z</dt><dd id="selZ">--</dd>
-            <dt>yaw</dt><dd id="selYaw">--</dd>
-          </dl>
-          <div class="actions compact-actions">
-            <button id="publishPose" type="button" disabled>Publish Pose</button>
-          </div>
-          <p id="publishResult" class="result">No command published.</p>
-        </section>
-
-        <section class="collapsible" data-collapsed="true">
+        <section class="collapsible single-only" data-collapsed="true">
           <div class="collapse-head">
             <h2>Terminal Logs</h2>
             <button class="collapse-toggle" type="button" aria-expanded="false">Show</button>
@@ -372,22 +566,24 @@
             <button class="collapse-toggle" type="button" aria-expanded="false">Show</button>
           </div>
           <div class="collapse-body" hidden>
-          <label><input type="checkbox" data-layer="global_map" checked> global map</label>
-          <label><input type="checkbox" data-layer="local_map" checked> local map</label>
-          <label><input type="checkbox" data-layer="current_lidar" checked> current lidar</label>
-          <label><input type="checkbox" data-layer="mapcloud" checked> navigation map</label>
-          <label><input type="checkbox" data-layer="mapground" checked> ground map</label>
-          <label><input type="checkbox" data-layer="obstacles" checked> obstacles</label>
-          <label><input type="checkbox" data-layer="grid_terrain" checked> grid terrain</label>
-          <label><input type="checkbox" data-layer="gpu_ground"> local ground</label>
-          <label><input type="checkbox" id="perceptionWindowLayer" checked> perception window <span id="perceptionWindowSize" class="layer-note"></span></label>
-          <label><input type="checkbox" id="pathLayer" checked> planning paths</label>
-          <label><input type="checkbox" id="trajectoryLayer" checked> best trajectory</label>
-          <label><input type="checkbox" id="vehicleLayer" checked> vehicle</label>
+            <div class="layer-grid">
+              <label class="single-only"><input type="checkbox" data-layer="global_map" checked> global map</label>
+              <label class="single-only"><input type="checkbox" data-layer="local_map" checked> local map</label>
+              <label class="single-only"><input type="checkbox" data-layer="current_lidar" checked> current lidar</label>
+              <label class="single-only"><input type="checkbox" data-layer="mapcloud" checked> navigation map</label>
+              <label class="single-only"><input type="checkbox" data-layer="mapground" checked> ground map</label>
+              <label class="single-only"><input type="checkbox" data-layer="obstacles" checked> obstacles</label>
+              <label class="single-only"><input type="checkbox" data-layer="grid_terrain" checked> grid terrain</label>
+              <label class="single-only"><input type="checkbox" data-layer="gpu_ground"> local ground</label>
+              <label class="single-only"><input type="checkbox" id="perceptionWindowLayer" checked> perception window <span id="perceptionWindowSize" class="layer-note"></span></label>
+              <label><input type="checkbox" id="pathLayer" checked> planning paths</label>
+              <label><input type="checkbox" id="trajectoryLayer" checked> best trajectory</label>
+              <label><input type="checkbox" id="vehicleLayer" checked> vehicle</label>
+            </div>
           </div>
         </section>
 
-        <section class="collapsible" data-collapsed="true">
+        <section class="collapsible single-only" data-collapsed="true">
           <div class="collapse-head">
             <h2>Sources</h2>
             <button class="collapse-toggle" type="button" aria-expanded="false">Show</button>
@@ -397,171 +593,162 @@
           </div>
         </section>
         </div>
+        </div>
 
-        <div id="mappingSidebar" class="panel-view" data-panel="mapping">
-        <section class="startup-card">
-          <h2>Startup</h2>
-          <div class="actions process-controls">
-            <button class="start-log" data-managed-target="chassis" type="button" aria-pressed="false">Start hunter</button>
-            <button class="start-log" data-managed-target="imu" type="button" aria-pressed="false">Start IMU</button>
-            <button class="start-log" data-managed-target="lidar" type="button" aria-pressed="false">Start Lidar</button>
-            <button id="mappingProcessToggle" class="start-log" data-managed-target="mapping" type="button" aria-pressed="false">Start Mapping</button>
-            <button id="explorationProcessToggle" class="start-log" data-managed-target="exploration" type="button" aria-pressed="false">Start Exploration</button>
-            <button id="mappingTopicLoggingToggle" class="start-log topic-logging-toggle" data-topic-logging-toggle type="button" aria-pressed="false" disabled>开始记录话题</button>
-            <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
-          </div>
-          <div class="startup-rate-row">
-            <span class="rate-chip" data-diagnostics-chip="imu">IMU --</span>
-            <span class="rate-chip" data-diagnostics-chip="lidar">Lidar --</span>
-          </div>
-          <p id="mappingTopicLoggingState" class="topic-logging-state" data-topic-logging-state role="status" aria-live="polite" hidden></p>
-          <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
-        </section>
-
-        <section class="collapsible" data-collapsed="true">
-          <div class="collapse-head">
-            <h2>Mapping Logs</h2>
-            <button class="collapse-toggle" type="button" aria-expanded="false">Show</button>
-          </div>
-          <div class="collapse-body" hidden>
-          <div class="terminal-list">
-            <article class="terminal">
-              <div class="terminal-header">
-                <span>Mapping</span>
-                <span id="mappingLogState" data-log-state="mapping" class="pill waiting">disabled</span>
+        <div id="mappingSidebar" class="panel-view mapping-workbench" data-panel="mapping">
+          <div class="dual-context-notice" role="note">建图、探索和录制使用本机的单车配置。</div>
+          <section class="startup-card">
+            <h2>建图操作</h2>
+            <div class="mapping-hardware">
+              <div class="mapping-hardware-head">
+                <h3>硬件</h3>
+                <div class="startup-rate-row">
+                  <span class="rate-chip" data-diagnostics-chip="imu">IMU --</span>
+                  <span class="rate-chip" data-diagnostics-chip="lidar">雷达 --</span>
+                </div>
               </div>
-              <pre id="mappingLogs" data-log-output="mapping"></pre>
-            </article>
-            <article class="terminal">
-              <div class="terminal-header">
-                <span>Exploration</span>
-                <span id="explorationLogState" data-log-state="exploration" class="pill waiting">disabled</span>
+              <div class="actions mapping-hardware-actions">
+                <button class="start-log" data-managed-target="chassis" data-process-label="底盘" type="button" aria-pressed="false">启动底盘</button>
+                <button class="start-log" data-managed-target="imu" data-process-label="IMU" type="button" aria-pressed="false">启动 IMU</button>
+                <button class="start-log" data-managed-target="lidar" data-process-label="雷达" type="button" aria-pressed="false">启动雷达</button>
               </div>
-              <pre id="explorationLogs" data-log-output="exploration"></pre>
-            </article>
-          </div>
-          </div>
-        </section>
-
-        <section class="collapsible" data-collapsed="true">
-          <div class="collapse-head">
-            <h2>Hardware Logs</h2>
-            <button class="collapse-toggle" type="button" aria-expanded="false">Show</button>
-          </div>
-          <div class="collapse-body" hidden>
-          <div class="terminal-list">
-            <article class="terminal">
-              <div class="terminal-header">
-                <span>hunter</span>
-                <span data-log-state="chassis" class="pill waiting">disabled</span>
+            </div>
+            <div class="mapping-operation-row">
+              <div class="actions">
+                <button id="mappingProcessToggle" class="start-log" data-managed-target="mapping" data-process-label="建图" type="button" aria-pressed="false">启动建图</button>
+                <button id="explorationProcessToggle" class="start-log" data-managed-target="exploration" data-process-label="自主探索" type="button" aria-pressed="false">启动自主探索</button>
+                <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
+                <button id="openSaveMap" type="button" disabled>保存地图</button>
               </div>
-              <pre class="hardware-log" data-log-output="chassis"></pre>
-            </article>
-            <article class="terminal">
-              <div class="terminal-header">
-                <span>IMU</span>
-                <span data-log-state="imu" class="pill waiting">disabled</span>
+              <p class="mapping-operation-status"><span>探索</span><span id="explorationStatus" role="status" aria-live="polite">未启动</span></p>
+              <p id="saveMapStatus" class="result" role="status" aria-live="polite">启动建图后可保存地图。</p>
+              <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
+            </div>
+          </section>
+
+          <details id="mappingLayers" class="mapping-disclosure" open>
+            <summary>地图图层</summary>
+            <div class="mapping-disclosure-body layer-grid">
+              <label><input type="checkbox" data-mapping-layer="global_map" checked> 全局点云</label>
+              <label><input type="checkbox" data-mapping-layer="ground" checked> 全局地面</label>
+              <label><input type="checkbox" data-mapping-layer="frontier" checked> 探索边界</label>
+              <label><input type="checkbox" data-mapping-layer="obstacles" checked> 探索障碍点</label>
+              <label><input type="checkbox" data-mapping-layer="terrain"> 地形图</label>
+              <label><input type="checkbox" data-mapping-layer="gpu_ground"> 局部地面</label>
+              <label><input type="checkbox" id="mappingPathLayer" checked> 建图轨迹</label>
+              <label><input type="checkbox" id="explorationPathsLayer" checked> 探索路径</label>
+              <label><input type="checkbox" id="explorationTrajectoryLayer" checked> 预测轨迹</label>
+              <label><input type="checkbox" id="explorationWaypointLayer" checked> 探索航点</label>
+              <label><input type="checkbox" id="mappingVehicleLayer" checked> 车辆位姿</label>
+            </div>
+          </details>
+
+          <details class="mapping-disclosure">
+            <summary>数据录制 <span id="recordingStatus" class="mapping-recording-status" role="status" aria-live="polite">当前未录制。</span></summary>
+            <div class="mapping-disclosure-body">
+              <div class="actions">
+                <button id="openRecordBag" type="button" disabled>开始录制</button>
+                <button id="stopRecording" type="button" disabled>停止录制</button>
               </div>
-              <pre class="hardware-log" data-log-output="imu"></pre>
-            </article>
-            <article class="terminal">
-              <div class="terminal-header">
-                <span>Lidar</span>
-                <span data-log-state="lidar" class="pill waiting">disabled</span>
+              <p id="recordingOutput" class="recording-path"></p>
+              <div class="actions">
+                <button id="mappingTopicLoggingToggle" class="start-log topic-logging-toggle" data-topic-logging-toggle type="button" aria-pressed="false" disabled>开始记录话题</button>
               </div>
-              <pre class="hardware-log" data-log-output="lidar"></pre>
-            </article>
-          </div>
-          </div>
-        </section>
+              <p id="mappingTopicLoggingState" class="topic-logging-state" data-topic-logging-state role="status" aria-live="polite" hidden></p>
+            </div>
+          </details>
 
-        <section>
-          <h2>Save Map</h2>
-          <div class="actions">
-            <button id="openSaveMap" type="button" disabled>Save Map</button>
-          </div>
-          <p id="saveMapStatus" class="result" role="status" aria-live="polite">Start mapping to enable saving.</p>
-        </section>
+          <details class="mapping-disclosure">
+            <summary>位姿与数据来源</summary>
+            <div class="mapping-disclosure-body">
+              <h3>建图位姿</h3>
+              <dl class="metrics metric-grid-pose">
+                <div class="metric-tile"><dt>X</dt><dd id="mappingPoseX">--</dd></div>
+                <div class="metric-tile"><dt>Y</dt><dd id="mappingPoseY">--</dd></div>
+                <div class="metric-tile"><dt>Z</dt><dd id="mappingPoseZ">--</dd></div>
+                <div class="metric-tile"><dt>偏航角</dt><dd id="mappingPoseYaw">--</dd></div>
+                <div class="metric-tile is-wide"><dt>里程计延迟</dt><dd id="mappingOdomAge">--</dd></div>
+              </dl>
+              <h3>探索航点</h3>
+              <dl class="metrics metric-grid-3">
+                <div class="metric-tile"><dt>X</dt><dd id="explorationWpX">--</dd></div>
+                <div class="metric-tile"><dt>Y</dt><dd id="explorationWpY">--</dd></div>
+                <div class="metric-tile"><dt>Z</dt><dd id="explorationWpZ">--</dd></div>
+              </dl>
+              <h3>数据来源</h3>
+              <div id="mappingSources" class="sources"></div>
+            </div>
+          </details>
 
-        <section>
-          <h2>录制数据包</h2>
-          <div class="actions">
-            <button id="openRecordBag" type="button" disabled>开始录制</button>
-            <button id="stopRecording" type="button" disabled>停止录制</button>
-          </div>
-          <p id="recordingStatus" class="result" role="status" aria-live="polite">当前未录制。</p>
-          <p id="recordingOutput" class="recording-path"></p>
-        </section>
-
-        <section class="compact-card">
-          <h2>Mapping Pose</h2>
-          <dl class="metrics">
-            <dt>x</dt><dd id="mappingPoseX">--</dd>
-            <dt>y</dt><dd id="mappingPoseY">--</dd>
-            <dt>z</dt><dd id="mappingPoseZ">--</dd>
-            <dt>yaw</dt><dd id="mappingPoseYaw">--</dd>
-            <dt>odom age</dt><dd id="mappingOdomAge">--</dd>
-          </dl>
-        </section>
-
-        <section class="compact-card">
-          <h2>Exploration</h2>
-          <p id="explorationStatus" class="result" role="status" aria-live="polite">未启动</p>
-          <dl class="metrics">
-            <dt>wp x</dt><dd id="explorationWpX">--</dd>
-            <dt>wp y</dt><dd id="explorationWpY">--</dd>
-            <dt>wp z</dt><dd id="explorationWpZ">--</dd>
-          </dl>
-        </section>
-
-        <section>
-          <h2>Mapping Layers</h2>
-          <label><input type="checkbox" data-mapping-layer="global_map" checked> mapping global map</label>
-          <label><input type="checkbox" data-mapping-layer="ground" checked> mapping ground</label>
-          <label><input type="checkbox" data-mapping-layer="frontier" checked> exploration frontiers</label>
-          <label><input type="checkbox" data-mapping-layer="obstacles" checked> exploration obstacles</label>
-          <label><input type="checkbox" data-mapping-layer="terrain"> terrain map</label>
-          <label><input type="checkbox" data-mapping-layer="gpu_ground"> local ground</label>
-          <label><input type="checkbox" id="mappingPathLayer" checked> mapping path</label>
-          <label><input type="checkbox" id="explorationPathsLayer" checked> exploration paths</label>
-          <label><input type="checkbox" id="explorationTrajectoryLayer" checked> best trajectory</label>
-          <label><input type="checkbox" id="explorationWaypointLayer" checked> exploration waypoint</label>
-          <label><input type="checkbox" id="mappingVehicleLayer" checked> mapping pose</label>
-        </section>
-
-        <section>
-          <h2>Mapping Sources</h2>
-          <div id="mappingSources" class="sources"></div>
-        </section>
+          <details class="mapping-disclosure">
+            <summary>建图与硬件日志</summary>
+            <div class="mapping-disclosure-body terminal-list">
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>建图</span>
+                  <span id="mappingLogState" data-log-state="mapping" class="pill waiting">未启动</span>
+                </div>
+                <pre id="mappingLogs" data-log-output="mapping"></pre>
+              </article>
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>自主探索</span>
+                  <span id="explorationLogState" data-log-state="exploration" class="pill waiting">未启动</span>
+                </div>
+                <pre id="explorationLogs" data-log-output="exploration"></pre>
+              </article>
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>底盘</span>
+                  <span data-log-state="chassis" class="pill waiting">未启动</span>
+                </div>
+                <pre class="hardware-log" data-log-output="chassis"></pre>
+              </article>
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>IMU</span>
+                  <span data-log-state="imu" class="pill waiting">未启动</span>
+                </div>
+                <pre class="hardware-log" data-log-output="imu"></pre>
+              </article>
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>雷达</span>
+                  <span data-log-state="lidar" class="pill waiting">未启动</span>
+                </div>
+                <pre class="hardware-log" data-log-output="lidar"></pre>
+              </article>
+            </div>
+          </details>
         </div>
         </div>
       </aside>
     </main>
     <dialog id="saveMapDialog" aria-labelledby="saveMapTitle">
       <form id="saveMapForm">
-        <h2 id="saveMapTitle">Save Map</h2>
-        <label for="saveMapDirectory">Parent directory (absolute path on robot)</label>
+        <h2 id="saveMapTitle">保存地图</h2>
+        <label for="saveMapDirectory">保存目录（机器人上的绝对路径）</label>
         <div class="recording-dir-row">
           <input id="saveMapDirectory" name="directory" type="text" placeholder="/home/robot/map" autocomplete="off" required>
-          <button id="browseSaveMapDirectory" type="button">Browse...</button>
+          <button id="browseSaveMapDirectory" type="button">浏览目录</button>
         </div>
         <div id="saveMapBrowser" class="recording-browser" hidden>
           <div class="recording-browser-head">
-            <button id="saveMapBrowserUp" type="button">Up</button>
+            <button id="saveMapBrowserUp" type="button">上级目录</button>
             <code id="saveMapBrowserPath" class="recording-path"></code>
           </div>
           <div id="saveMapBrowserList" class="recording-browser-list"></div>
-          <button id="saveMapBrowserUse" type="button">Use this directory</button>
+          <button id="saveMapBrowserUse" type="button">使用此目录</button>
         </div>
         <p id="saveMapBrowserError" class="recording-error" role="alert"></p>
-        <label for="saveMapName">Map folder name</label>
+        <label for="saveMapName">地图文件夹名称</label>
         <input id="saveMapName" name="name" type="text" value="hesai_clean" autocomplete="off" required>
         <p id="saveMapOutput" class="recording-path"></p>
-        <label class="save-map-option"><input id="saveMapTiled" type="checkbox" checked> Save tiled map</label>
-        <p class="save-map-hint">Parent must exist and be writable. The map folder is created or overwritten.</p>
+        <label class="save-map-option"><input id="saveMapTiled" type="checkbox" checked> 保存分块地图</label>
+        <p class="save-map-hint">保存目录须存在且可写。已有的同名地图文件夹会被覆盖。</p>
         <div class="save-map-dialog-actions">
-          <button id="cancelSaveMap" type="button">Cancel</button>
-          <button id="confirmSaveMap" type="submit">Save</button>
+          <button id="cancelSaveMap" type="button">取消</button>
+          <button id="confirmSaveMap" type="submit">保存</button>
         </div>
       </form>
     </dialog>
