@@ -34,7 +34,7 @@ With a local copy of `publish_stats_collector_test.cc`, build against the canoni
 ```bash
 g++ -std=c++17 -O2 -pthread \
   -I /home/robot/hesailidar_ws/src/HesaiLidar_ROS_2.0/src \
-  /home/robot/web_ws/src/web_control/docs/driver_publish_stats/publish_stats_collector_test.cc \
+  /home/robot/web_ws/src/web_control/tests/driver_publish_stats/publish_stats_collector_test.cc \
   -o /tmp/publish_stats_test
 /tmp/publish_stats_test
 ```

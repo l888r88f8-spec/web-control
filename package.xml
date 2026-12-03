@@ -18,7 +18,7 @@
   <depend>libpcl-all</depend>
   <depend>std_srvs</depend>
   <depend>keyboard_handler</depend>
-  <depend>lio_sam_hesai</depend>
+  <depend>interface</depend>
   <exec_depend>pgo</exec_depend>
   <exec_depend>localizer</exec_depend>
   <depend>nav_msgs</depend>

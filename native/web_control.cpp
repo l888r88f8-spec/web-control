@@ -10,7 +10,10 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <ament_index_cpp/get_package_prefix.hpp>
+#include <interface/srv/save_map_options.hpp>
+#ifdef WEB_CONTROL_HAS_LIO_SAM
 #include <lio_sam_hesai/srv/save_map_options.hpp>
+#endif
 #include <rcl_interfaces/srv/get_parameters.hpp>
 
 #include <atomic>
@@ -32,9 +35,45 @@ namespace
 namespace fs = std::filesystem;
 using nlohmann::json;
 using namespace std::chrono_literals;
-using SaveMap = lio_sam_hesai::srv::SaveMapOptions;
 using GetParameters = rcl_interfaces::srv::GetParameters;
 enum class Vehicle { differential, ackermann, dual, none };
+
+template<typename Service>
+void configure_save_map_client(
+  rclcpp::Node & node, CatalogConfig & config, const std::string & service,
+  bool supports_tiled_map)
+{
+  const auto client = node.create_client<Service>(service);
+  config.save_map_available = [client]() {
+      const bool ready = client->service_is_ready();
+      if (!ready) {
+        client->prune_pending_requests();
+      }
+      return ready;
+    };
+  config.save_map = [client, supports_tiled_map](
+    const SaveMapRequest & data, CatalogConfig::SaveMapCompletion done)
+    {
+      if (!client->service_is_ready()) {
+        throw std::runtime_error("save map service unavailable");
+      }
+      auto request = std::make_shared<typename Service::Request>();
+      request->destination = data.destination;
+      request->resolution = data.resolution;
+      request->ground_resolution = data.ground_resolution;
+      request->save_ground_map = true;
+      request->save_tiled_map = supports_tiled_map && data.save_tiled_map;
+      client->async_send_request(request,
+        [done = std::move(done)](typename rclcpp::Client<Service>::SharedFuture future) {
+          try {
+            const auto reply = future.get();
+            done(reply->success, reply->message);
+          } catch (const std::exception & error) {
+            done(false, error.what());
+          }
+        });
+    };
+}
 
 std::string vehicle_name(Vehicle vehicle)
 {
@@ -197,10 +236,8 @@ public:
     managed_config.log_directory = managed_log_directory(
       declare_parameter<std::string>("managed_log_dir", ""));
     const auto save_map_service = declare_parameter<std::string>(
-      "save_map_service", "/lio_sam/save_map_options");
-    if (!save_map_service.empty()) {
-      save_map_ = create_client<SaveMap>(save_map_service);
-    }
+      "save_map_service", mapping_launch.package == "pgo" ?
+      "/pgo/save_map_options" : "/lio_sam/save_map_options");
     CatalogConfig catalog_config;
     catalog_config.clock = []() {return wall_time();};
     catalog_config.recording_root = declare_parameter<std::string>("recording_root", "/");
@@ -223,36 +260,19 @@ public:
           }
         }
       };
-    catalog_config.save_map_available = [this]() {
-        if (!save_map_) {
-          return false;
-        }
-        const bool ready = save_map_->service_is_ready();
-        if (!ready) {
-          save_map_->prune_pending_requests();
-        }
-        return ready;
-      };
-    catalog_config.save_map = [this](const SaveMapRequest & data, CatalogConfig::SaveMapCompletion done) {
-        if (!save_map_ || !save_map_->service_is_ready()) {
-          throw std::runtime_error("save map service unavailable");
-        }
-        auto request = std::make_shared<SaveMap::Request>();
-        request->destination = data.destination;
-        request->resolution = data.resolution;
-        request->ground_resolution = data.ground_resolution;
-        request->save_ground_map = true;
-        request->save_tiled_map = mapping_supports_tiled_map_ && data.save_tiled_map;
-        save_map_->async_send_request(request,
-          [done = std::move(done)](rclcpp::Client<SaveMap>::SharedFuture future) {
-            try {
-              const auto reply = future.get();
-              done(reply->success, reply->message);
-            } catch (const std::exception & error) {
-              done(false, error.what());
-            }
-          });
-      };
+    if (!save_map_service.empty()) {
+      if (mapping_launch.package == "pgo" || save_map_service == "/pgo/save_map_options") {
+        configure_save_map_client<interface::srv::SaveMapOptions>(
+          *this, catalog_config, save_map_service, mapping_supports_tiled_map_);
+      } else {
+#ifdef WEB_CONTROL_HAS_LIO_SAM
+        configure_save_map_client<lio_sam_hesai::srv::SaveMapOptions>(
+          *this, catalog_config, save_map_service, mapping_supports_tiled_map_);
+#else
+        RCLCPP_WARN(get_logger(), "LIO-SAM map saving is unavailable in this build");
+#endif
+      }
+    }
 
     catalog_ = std::make_unique<Catalog>(std::move(catalog_config));
     if (vehicle_ == Vehicle::dual) {
@@ -722,7 +742,6 @@ private:
   std::mutex perception_mutex_;
   json perception_{{"available", false}, {"updated", 0.0}};
   bool perception_pending_ = false;
-  rclcpp::Client<SaveMap>::SharedPtr save_map_;
   bool mapping_supports_tiled_map_ = true;
   bool localization_global_only_ = false;
   bool vehicle_switch_available_ = false;
