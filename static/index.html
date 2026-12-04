@@ -393,11 +393,16 @@
                 <option value="grid">Grid</option>
                 <option value="original">原全局</option>
               </select>
-              <label class="coop-sim-check" title="拉起车端定位与导航时是否启用仿真时间 use_sim">
-                <input id="coopUseSim" type="checkbox">
-                <span>仿真</span>
-              </label>
             </div>
+            <div class="coop-launch-opts">
+              <label for="coopTimeMode">时间模式</label>
+              <select id="coopTimeMode" aria-describedby="coopTimeModeStatus" disabled>
+                <option value="system">系统时间</option>
+                <option value="simulation">仿真时间</option>
+              </select>
+              <button id="coopApplyTimeMode" class="coop-mini-btn" type="button" disabled>应用</button>
+            </div>
+            <div id="coopTimeModeStatus" class="coop-time-mode-status" role="status" hidden></div>
             <div id="coopMapMismatchBanner" class="coop-warn-banner" role="status" hidden></div>
             <div class="coop-actions coop-boot-bar">
               <button id="coopStartBoth" class="coop-btn is-good" type="button">一键启双车</button>

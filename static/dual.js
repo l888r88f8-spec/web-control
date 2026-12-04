@@ -159,7 +159,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let groundCloud = null;
   let showPriorMap = true;
   let showExternalObstacles = true;
-  let useSimInitialized = false;
+  let timeModeInitialized = false;
   let mapSource = "";
   let mapFailedFor = "";
   let mapPending = false;
@@ -418,18 +418,23 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     const payload = { robot, target, action };
     if (action === "start" || action === "restart") {
       payload.planner = document.getElementById("coopPlannerSelect")?.value || "grid";
-      payload.use_sim = Boolean(document.getElementById("coopUseSim")?.checked);
     }
     return post("/api/coop/process", payload);
   }
 
   async function both(action) {
     const order = action === "start" ? ["localization", "navigation"] : ["navigation", "localization"];
-    const results = await Promise.allSettled(Object.keys(names).map(async (robot) => {
-      for (const target of order) await process(robot, target, action);
-    }));
-    const failures = results.flatMap((result, i) => result.status === "rejected" ?
-      [Object.values(names)[i] + " " + result.reason.message] : []);
+    const failures = [];
+    for (const [robot, caption] of Object.entries(names)) {
+      for (const target of order) {
+        try {
+          await process(robot, target, action);
+        } catch (error) {
+          failures.push(`${caption} ${targets[target]} ${error.message}`);
+          if (action === "start") break;
+        }
+      }
+    }
     if (failures.length) throw new Error(failures.join(" · "));
     return { message: action === "start" ? "双车定位与导航已启动" : "双车定位与导航已停止" };
   }
@@ -723,10 +728,20 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   }
 
   function updatePanel(data) {
-    if (!useSimInitialized && typeof data.use_sim_time === "boolean") {
-      const simBox = document.getElementById("coopUseSim");
-      if (simBox) simBox.checked = data.use_sim_time;
-      useSimInitialized = true;
+    if (typeof data.use_sim_time === "boolean") {
+      const selection = document.getElementById("coopTimeMode");
+      const apply = document.getElementById("coopApplyTimeMode");
+      const status = document.getElementById("coopTimeModeStatus");
+      if (!timeModeInitialized) {
+        selection.value = data.use_sim_time ? "simulation" : "system";
+        selection.disabled = apply.disabled = false;
+        timeModeInitialized = true;
+      }
+      const message = data.time_mode_apply_required ? "请重新应用时间模式" :
+        data.use_sim_time && !data.sim_clock_ready ? "仿真时间 · 等待 /clock" :
+        data.use_sim_time ? "Web 使用仿真时间" : "Web 使用系统时间";
+      if (status.textContent !== message) status.textContent = message;
+      status.hidden = false;
     }
     updateMiniStrip(data);
     updateSingleNavBar(data);
@@ -955,6 +970,18 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         void performed(() => both("start")));
       document.getElementById("coopStopBoth").addEventListener("click", () =>
         void performed(() => both("stop")));
+      const timeMode = document.getElementById("coopTimeMode");
+      const applyTimeMode = document.getElementById("coopApplyTimeMode");
+      applyTimeMode.addEventListener("click", async () => {
+        timeMode.disabled = applyTimeMode.disabled = true;
+        try {
+          await performed(() => post("/api/coop/time-mode", {
+            use_sim_time: timeMode.value === "simulation",
+          }));
+        } finally {
+          timeMode.disabled = applyTimeMode.disabled = false;
+        }
+      });
 
       document.getElementById("coopPrimaryAction")?.addEventListener("click", (event) => {
         const mode = event.currentTarget.dataset.mode;

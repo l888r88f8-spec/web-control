@@ -15,6 +15,7 @@
   <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>dddmr_coop_msgs</depend>
+  <exec_depend>dddmr_coop_navigation</exec_depend>
   <depend>libpcl-all</depend>
   <depend>std_srvs</depend>
   <depend>keyboard_handler</depend>
@@ -24,6 +25,7 @@
   <depend>nav_msgs</depend>
   <depend>nlohmann-json-dev</depend>
   <depend>rcl_interfaces</depend>
+  <depend>rosgraph_msgs</depend>
   <depend>rclcpp</depend>
   <depend>rosbag2_cpp</depend>
   <depend>rosbag2_transport</depend>
@@ -32,6 +34,7 @@
   <depend>tf2_ros</depend>
   <depend>visualization_msgs</depend>
   <depend>yaml-cpp</depend>
+  <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rosbag2_storage_default_plugins</exec_depend>
 

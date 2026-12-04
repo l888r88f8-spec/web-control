@@ -1828,17 +1828,9 @@ button.stop-log:disabled:hover,
   height: 32px;
 }
 
-.coop-sim-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+.coop-time-mode-status {
   font-size: 12px;
-  font-weight: 600;
   color: var(--text-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  user-select: none;
 }
 
 .coop-warn-banner {

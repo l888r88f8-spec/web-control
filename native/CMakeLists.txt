@@ -14,6 +14,7 @@ find_package(lio_sam_hesai QUIET)
 find_package(keyboard_handler REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
+find_package(rosgraph_msgs REQUIRED)
 find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_transport REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -48,7 +49,8 @@ target_compile_definitions(web_control_cpp PRIVATE
   WEB_CONTROL_STATIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../static")
 target_link_libraries(web_control_cpp PRIVATE
   web_control_terrain web_control_services Boost::system ament_index_cpp::ament_index_cpp
-  ${interface_TARGETS} ${rcl_interfaces_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS}
+  ${interface_TARGETS} ${rcl_interfaces_TARGETS} ${rosgraph_msgs_TARGETS}
+  ${std_msgs_TARGETS} ${tf2_msgs_TARGETS}
   tf2_ros::tf2_ros ${dddmr_coop_msgs_TARGETS} ${std_srvs_TARGETS} ${PCL_LIBRARIES})
 if(lio_sam_hesai_FOUND)
   target_compile_definitions(web_control_cpp PRIVATE WEB_CONTROL_HAS_LIO_SAM)
