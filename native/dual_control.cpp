@@ -178,6 +178,14 @@ struct TimeModeNode
 struct Vehicle
 {
   explicit Vehicle(std::string id) : name(std::move(id)) {}
+
+  void clear_tracks()
+  {
+    path = {};
+    trajectory = {};
+    probe = {};
+  }
+
   const std::string name;
   rclcpp::Node::SharedPtr node;
   std::unique_ptr<RobotControl> robot;
@@ -200,6 +208,13 @@ struct Vehicle
   Track path, trajectory, probe;
 };
 
+std::optional<std::int32_t> navigation_pid(const ProcessStatus & status)
+{
+  const auto navigation = std::find_if(status.targets.begin(), status.targets.end(),
+      [](const auto & target) {return target.target == "navigation" && target.running;});
+  return navigation == status.targets.end() ? std::nullopt : std::make_optional(navigation->pid);
+}
+
 bool control_path(std::string_view path)
 {
   return path == "/api/goal" || path == "/api/teleop" || path == "/api/initialpose" ||
@@ -217,6 +232,7 @@ public:
       "cooperative_use_sim_time", node.get_parameter("use_sim_time").as_bool())),
     mission_client_(node.create_client<MissionControl>("/coop/mission/control")),
     tasks_client_(node.create_client<SetMission>("/coop/mission/set_tasks")),
+    append_tasks_client_(node.create_client<SetMission>("/coop/mission/append_tasks")),
     teleop_deadzone_(node.has_parameter("teleop_deadzone") ?
       std::clamp(node.get_parameter("teleop_deadzone").as_double(), 0.0, 0.99) : 0.08)
   {
@@ -293,6 +309,10 @@ public:
       [this, &vehicle](const ProcessStatus & msg) {
         if (msg.robot_id == vehicle.name) {
           std::lock_guard<std::mutex> lock(state_mutex_);
+          const auto previous_pid = navigation_pid(vehicle.processes);
+          if (previous_pid && previous_pid != navigation_pid(msg)) {
+            vehicle.clear_tracks();
+          }
           vehicle.processes = msg;
           vehicle.process_received = Clock::now();
         }
@@ -341,7 +361,8 @@ public:
         vehicle.external_obstacles_received = Clock::now();
       }));
     subscriptions.push_back(node_.create_subscription<nav_msgs::msg::Path>(
-      prefix + "/global_path", 1, [this, &vehicle](const nav_msgs::msg::Path & msg) {
+      prefix + "/global_path", rclcpp::QoS(1).reliable().transient_local(),
+      [this, &vehicle](const nav_msgs::msg::Path & msg) {
         save_track(vehicle.path, msg.header.frame_id, msg.poses,
           [](const auto & item) -> const auto & {return item.pose;});
       }));
@@ -480,8 +501,9 @@ public:
         data["locked"] = vehicle.motion.locked;
         data["stopped"] = vehicle.motion.stopped;
       }
-      for (const auto & entry : std::array<std::pair<std::string, const Track *>, 3>{
-        std::make_pair("path", &vehicle.path), std::make_pair("trajectory", &vehicle.trajectory),
+      data["path"] = vehicle.path.values;
+      for (const auto & entry : std::array<std::pair<std::string, const Track *>, 2>{
+        std::make_pair("trajectory", &vehicle.trajectory),
         std::make_pair("probe", &vehicle.probe)})
       {
         data[entry.first] = data["online"] == true && now - entry.second->received <= 4s ?
@@ -729,7 +751,8 @@ public:
         message.preferred_robot = item.value("preferred_robot", std::string("auto"));
         cmd->tasks.push_back(std::move(message));
       }
-      const auto result = call<SetMission>(tasks_client_, cmd);
+      const auto & client = body.value("append", false) ? append_tasks_client_ : tasks_client_;
+      const auto result = call<SetMission>(client, cmd);
       const bool ok = result && result->ok;
       return reply(ok, result ? result->message : "mission coordinator unavailable",
         result ? (ok ? 200 : 409) : 503);
@@ -807,6 +830,10 @@ public:
       return reply(false, "process agent unavailable", 503);
     }
     if (result->ok && cmd->target == "navigation" && cmd->action != "start") {
+      if (cmd->action == "stop") {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        vehicle->clear_tracks();
+      }
       vehicle->robot->navigation_stopped();
     }
     return HttpResponse::json({{"ok", result->ok}, {"message", result->message},
@@ -997,6 +1024,7 @@ public:
   Clock::time_point mission_received_{};
   rclcpp::Client<MissionControl>::SharedPtr mission_client_;
   rclcpp::Client<SetMission>::SharedPtr tasks_client_;
+  rclcpp::Client<SetMission>::SharedPtr append_tasks_client_;
   rclcpp::Subscription<MissionState>::SharedPtr mission_sub_;
   std::mutex map_mutex_;
   std::filesystem::path map_path_;
@@ -1021,6 +1049,14 @@ void DualControl::shutdown()
   impl_->time_mode_timer_->cancel();
   for (auto & vehicle : impl_->vehicles_) {
     vehicle.robot->shutdown();
+  }
+}
+
+void DualControl::clear_tracks()
+{
+  std::lock_guard<std::mutex> lock(impl_->state_mutex_);
+  for (auto & vehicle : impl_->vehicles_) {
+    vehicle.clear_tracks();
   }
 }
 

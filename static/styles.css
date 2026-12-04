@@ -607,7 +607,8 @@ input[type="checkbox"] {
 }
 
 .coop-hud-bar .coop-status-pill[data-tone="offline"],
-.coop-hud-bar .coop-status-pill[data-tone="canceled"] {
+.coop-hud-bar .coop-status-pill[data-tone="canceled"],
+.coop-hud-bar .coop-status-pill[data-tone="failed"] {
   border-color: rgba(239, 68, 68, 0.55);
   background: rgba(239, 68, 68, 0.22);
   color: #fecaca;
@@ -1920,7 +1921,8 @@ button.stop-log:disabled:hover,
 }
 
 .coop-status-pill[data-tone="offline"],
-.coop-status-pill[data-tone="canceled"] {
+.coop-status-pill[data-tone="canceled"],
+.coop-status-pill[data-tone="failed"] {
   border-color: rgba(220, 38, 38, 0.48);
   background: var(--bad-soft);
   color: var(--bad);

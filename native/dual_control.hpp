@@ -19,6 +19,7 @@ public:
   ~DualControl();
   void attach(rclcpp::Executor & executor);
   void shutdown();
+  void clear_tracks();
   bool busy() const;
   bool map_in_use() const;
   nlohmann::json state(

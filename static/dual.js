@@ -7,8 +7,8 @@ const priorGroundColor = 0x728884;
 const taskStates = ["待分配", "执行中", "已完成", "待接管", "失败", "已取消"];
 const taskColors = [0x94a3b8, 0x38bdf8, 0x22c55e, 0xa855f7, 0xef4444, 0x64748b];
 const taskTone = ["pending", "active", "done", "reassigned", "failed", "canceled"];
-const missionStates = ["待开始", "执行中", "已暂停", "已完成", "已取消"];
-const missionTone = ["idle", "running", "paused", "done", "canceled"];
+const missionStates = ["待开始", "执行中", "已暂停", "已完成", "已取消", "未完成"];
+const missionTone = ["idle", "running", "paused", "done", "canceled", "failed"];
 const roles = ["空闲", "执行中", "助导", "被助导", "已锁定"];
 const health = ["正常", "降级", "雷达故障", "相机故障", "失联"];
 const targets = { localization: "定位", navigation: "导航", chassis: "底盘", imu: "IMU", lidar: "雷达" };
@@ -413,6 +413,18 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     if (templates.some((t) => t.name === prev)) select.value = prev;
   }
 
+  async function submitDrafts(autoStart) {
+    if (!drafts.length) throw new Error("请先在地图上添加航点");
+    const tasks = drafts.slice();
+    const result = await post("/api/coop/mission", { tasks, auto_start: autoStart, append: true });
+    const submitted = new Set(tasks);
+    drafts.splice(0, drafts.length, ...drafts.filter((task) => !submitted.has(task)));
+    renderDraft();
+    updatePrimaryAction();
+    paint();
+    return result;
+  }
+
   async function process(robot, target, action) {
     const payload = { robot, target, action };
     if (action === "start" || action === "restart") {
@@ -575,7 +587,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       primary.disabled = false;
       primary.dataset.mode = "pause";
     } else if (mStatus === 2) {
-      primary.textContent = "▶ 继续协同任务";
+      primary.textContent = drafts.length ? `▶ 追加并继续 (${drafts.length} 点)` : "▶ 继续协同任务";
       primary.classList.add("is-good");
       primary.disabled = false;
       primary.dataset.mode = "resume";
@@ -839,10 +851,14 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     const mission = data.mission;
     const statusEl = document.getElementById("coopMissionStatus");
     const available = Boolean(mission?.available);
-    statusEl.textContent = available ? (missionStates[mission.status] || "未知") : "离线";
+    const tasks = mission?.tasks || [];
+    const status = mission?.status;
+    const label = missionStates[status] || "未知";
+    const completed = tasks.filter((task) => task.status === 2).length;
+    const progress = tasks.length ? ` · ${completed}/${tasks.length}` : "";
+    statusEl.textContent = available ? label + progress : "离线";
     statusEl.dataset.tone = available ? (missionTone[mission.status] || "idle") : "offline";
 
-    const tasks = mission?.tasks || [];
     const sig = JSON.stringify(tasks.map((t) => [t.task_id, t.status, t.assigned_robot, t.note, t.preferred_robot]));
     if (sig !== missionTaskSignature) {
       missionTaskSignature = sig;
@@ -967,13 +983,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         const mode = event.currentTarget.dataset.mode;
         if (mode === "none") return;
         void performed(async () => {
-          if (mode === "submit") {
-            const result = await post("/api/coop/mission", { tasks: drafts, auto_start: true });
-            drafts.length = 0;
-            renderDraft();
-            paint();
-            return result;
-          }
+          if (mode === "submit" || (mode === "resume" && drafts.length)) return submitDrafts(true);
           return post("/api/coop/mission", { action: mode });
         });
       });
@@ -994,14 +1004,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       });
 
       panel.querySelector('[data-coop-command="queue"]')?.addEventListener("click", () => {
-        void performed(async () => {
-          if (!drafts.length) throw new Error("请先在地图上添加航点");
-          const result = await post("/api/coop/mission", { tasks: drafts, auto_start: false });
-          drafts.length = 0;
-          renderDraft();
-          paint();
-          return result;
-        });
+        void performed(() => submitDrafts(false));
       });
 
       panel.querySelector('[data-coop-command="cancel"]')?.addEventListener("click", () => {

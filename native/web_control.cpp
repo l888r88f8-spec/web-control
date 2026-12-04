@@ -254,6 +254,9 @@ public:
     catalog_config.map_selected = [this](const MapSelection & selection, bool has_name) {
         if (has_name) {
           scene_.clear("selection");
+          if (dual_) {
+            dual_->clear_tracks();
+          }
           robot_.clear_action_status();
           if (selection.name) {
             robot_.map_selected(*selection.name);
