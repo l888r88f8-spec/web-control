@@ -21,8 +21,12 @@
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <fcntl.h>
+#include <regex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -174,6 +178,149 @@ std::string default_static_directory()
   } catch (const ament_index_cpp::PackageNotFoundError &) {
   }
   return WEB_CONTROL_STATIC_DIR;
+}
+
+std::optional<fs::path> resolve_inside(const fs::path & root, const fs::path & relative_or_subpath)
+{
+  if (root.empty() || relative_or_subpath.empty() || relative_or_subpath.is_absolute()) {
+    return std::nullopt;
+  }
+  std::error_code error;
+  const auto canonical_root = fs::canonical(root, error);
+  if (error) {
+    return std::nullopt;
+  }
+  const auto canonical_target = fs::canonical(canonical_root / relative_or_subpath, error);
+  if (error || !fs::is_regular_file(canonical_target, error)) {
+    return std::nullopt;
+  }
+  const auto rel = canonical_target.lexically_relative(canonical_root);
+  if (rel.empty() || *rel.begin() == "..") {
+    return std::nullopt;
+  }
+  return canonical_target;
+}
+
+std::optional<std::string> read_limited_text(const fs::path & file, std::size_t max_bytes = 4 * 1024 * 1024)
+{
+  std::ifstream stream(file, std::ios::binary | std::ios::ate);
+  if (!stream) {
+    return std::nullopt;
+  }
+  const auto size = stream.tellg();
+  if (size < 0 || static_cast<std::size_t>(size) > max_bytes) {
+    return std::nullopt;
+  }
+  std::string content(static_cast<std::size_t>(size), '\0');
+  stream.seekg(0, std::ios::beg);
+  if (!content.empty() && !stream.read(content.data(), static_cast<std::streamsize>(content.size()))) {
+    return std::nullopt;
+  }
+  return content;
+}
+
+HttpResponse mujoco_scene_response(const MapSelection & selection)
+{
+  const auto map_name = selection.name.value_or("");
+  if (!selection.entry) {
+    return HttpResponse::json({{"available", false}, {"map", map_name}});
+  }
+  const auto map_dir = selection.entry->global_map_path.parent_path();
+  json transform = {
+    {"x", 0.0}, {"y", 0.0}, {"z", 0.0},
+    {"roll", 0.0}, {"pitch", 0.0}, {"yaw", 0.0}};
+  std::string xml_filename;
+  if (const auto meta_path = resolve_inside(map_dir, "scene_meta.json")) {
+    if (const auto raw = read_limited_text(*meta_path, 256 * 1024)) {
+      const auto meta = json::parse(*raw, nullptr, false);
+      if (!meta.is_discarded() && meta.is_object()) {
+        if (meta.contains("xml") && meta["xml"].is_string()) {
+          xml_filename = meta["xml"].get<std::string>();
+        }
+        if (meta.contains("transform") && meta["transform"].is_object()) {
+          const auto & tf = meta["transform"];
+          for (const auto * key : {"x", "y", "z", "roll", "pitch", "yaw"}) {
+            if (tf.contains(key) && tf[key].is_number()) {
+              const double value = tf[key].get<double>();
+              if (std::isfinite(value)) {
+                transform[key] = value;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (xml_filename.empty()) {
+    if (resolve_inside(map_dir, "scene.xml")) {
+      xml_filename = "scene.xml";
+    } else {
+      std::vector<std::string> candidates;
+      std::error_code error;
+      for (const auto & entry : fs::directory_iterator(map_dir, error)) {
+        if (!error && entry.is_regular_file(error) && entry.path().extension() == ".xml") {
+          candidates.push_back(entry.path().filename().string());
+        }
+      }
+      std::sort(candidates.begin(), candidates.end());
+      for (const auto & name : candidates) {
+        if (name.find("scene") != std::string::npos ||
+          name.find("slope") != std::string::npos ||
+          name.find("world") != std::string::npos)
+        {
+          xml_filename = name;
+          break;
+        }
+      }
+      if (xml_filename.empty() && !candidates.empty()) {
+        xml_filename = candidates.front();
+      }
+    }
+  }
+  const auto xml_path = resolve_inside(map_dir, xml_filename);
+  if (!xml_path) {
+    return HttpResponse::json({{"available", false}, {"map", map_name}});
+  }
+  const auto xml_content = read_limited_text(*xml_path);
+  if (!xml_content) {
+    return HttpResponse::json({{"available", false}, {"map", map_name}});
+  }
+  json includes = json::object();
+  std::set<fs::path> visited{*xml_path};
+  std::deque<std::tuple<fs::path, std::string, int>> pending;
+  pending.emplace_back(xml_path->parent_path(), *xml_content, 0);
+  const std::regex include_re(R"(<include\b[^>]*\bfile\s*=\s*["']([^"']+)["'])");
+  std::error_code canonical_err;
+  const auto canonical_root = fs::canonical(map_dir, canonical_err);
+  while (!pending.empty() && !canonical_err) {
+    const auto [parent_dir, text, depth] = std::move(pending.front());
+    pending.pop_front();
+    if (depth >= 2) {
+      continue;
+    }
+    for (std::sregex_iterator it(text.begin(), text.end(), include_re), end; it != end; ++it) {
+      const std::string rel_attr = (*it)[1].str();
+      if (rel_attr.empty() || fs::path(rel_attr).is_absolute()) {
+        continue;
+      }
+      const auto rel_to_root = (parent_dir / rel_attr).lexically_relative(canonical_root);
+      const auto inc_path = resolve_inside(canonical_root, rel_to_root);
+      if (!inc_path || !visited.insert(*inc_path).second) {
+        continue;
+      }
+      if (const auto inc_text = read_limited_text(*inc_path)) {
+        includes[rel_attr] = *inc_text;
+        pending.emplace_back(inc_path->parent_path(), *inc_text, depth + 1);
+      }
+    }
+  }
+  return HttpResponse::json({
+    {"available", true},
+    {"map", map_name},
+    {"xml_name", xml_filename},
+    {"xml", *xml_content},
+    {"includes", std::move(includes)},
+    {"transform", std::move(transform)}});
 }
 
 std::int64_t integer_query(const Query & query, const std::string & key, std::int64_t fallback)
@@ -568,14 +715,18 @@ private:
       if (path == "/api/vehicle") {
         return HttpResponse::json(vehicle_status());
       }
+      if (path == "/api/map/mujoco_scene") {
+        return mujoco_scene_response(catalog_->selection());
+      }
       if (path == "/api/state") {
         const auto planner = catalog_->navigation_planner();
         auto response = scene_.state(false, planner);
         response.update(robot_.status(catalog_->selection().name));
         response["navigation_planner"] = planner;
         response["vehicle"] = vehicle_status();
+        const auto selected = catalog_->selection().name;
+        response["selected_map"] = selected.value_or("");
         if (dual_) {
-          const auto selected = catalog_->selection().name;
           response.update(dual_->state(query_value(request.query, "robot"), selected));
           response["coop_map"] = selected.value_or("");
         }

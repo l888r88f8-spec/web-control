@@ -410,6 +410,7 @@
                 <button id="coopResetView" class="coop-mini-btn" type="button">全景居中</button>
               </div>
               <div class="coop-layer-list">
+                <label><input id="dualSimSceneLayer" type="checkbox" checked> 仿真 3D 场景</label>
                 <label><input id="dualPriorMapLayer" type="checkbox" checked> 先验点云地图</label>
                 <label><input id="dualPathLayer" type="checkbox" checked> 双车规划路径</label>
                 <label><input id="dualTrajectoryLayer" type="checkbox" checked> 预测轨迹</label>
@@ -564,6 +565,7 @@
           </div>
           <div class="collapse-body" hidden>
             <div class="layer-grid">
+              <label class="single-only"><input type="checkbox" id="simSceneLayer" checked> simulation scene</label>
               <label class="single-only"><input type="checkbox" data-layer="global_map" checked> global map</label>
               <label class="single-only"><input type="checkbox" data-layer="local_map" checked> local map</label>
               <label class="single-only"><input type="checkbox" data-layer="current_lidar" checked> current lidar</label>

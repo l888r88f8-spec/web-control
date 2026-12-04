@@ -1,11 +1,12 @@
 import * as THREE from "./vendor/three.module.js";
+import { buildMujocoScene } from "./mujoco-scene.js";
 
 const names = { diff_drive: "差速车", ackermann: "阿克曼车" };
 const colors = { diff_drive: 0x76beca, ackermann: 0xe7ac68 };
 const priorMapColor = 0x9ea9ad;
 const priorGroundColor = 0x728884;
 const taskStates = ["待分配", "执行中", "已完成", "待接管", "失败", "已取消"];
-const taskColors = [0x94a3b8, 0x38bdf8, 0x22c55e, 0xa855f7, 0xef4444, 0x64748b];
+const taskColors = [0xef4444, 0xf97316, 0x22c55e, 0xef4444, 0xef4444, 0xef4444];
 const taskTone = ["pending", "active", "done", "reassigned", "failed", "canceled"];
 const missionStates = ["待开始", "执行中", "已暂停", "已完成", "已取消", "未完成"];
 const missionTone = ["idle", "running", "paused", "done", "canceled", "failed"];
@@ -157,11 +158,16 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let latest = {};
   let pointCloud = null;
   let groundCloud = null;
+  let simScene = null;
   let showPriorMap = true;
+  let showSimScene = true;
   let showExternalObstacles = true;
   let mapSource = "";
   let mapFailedFor = "";
   let mapPending = false;
+  let simSceneSource = "";
+  let simSceneFailedFor = "";
+  let simScenePending = false;
   let taskSignature = "";
   let missionTaskSignature = "";
   let activeLogRequest = null;
@@ -169,7 +175,6 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
 
   const mapTracks = new Map();
   const externalObsMeshes = new Map();
-  const robotLabels = new Map();
   const vehicleCardEls = new Map();
 
   function mapBaseName(path) {
@@ -208,15 +213,32 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     }
   }
 
+  function clearSimScene() {
+    if (simScene) {
+      root.remove(simScene.group);
+      simScene.dispose();
+      simScene = null;
+    }
+  }
+
   function applyMapVisibility() {
     if (pointCloud) pointCloud.visible = showPriorMap;
     if (groundCloud) groundCloud.visible = showPriorMap;
   }
 
+  function applySimSceneVisibility() {
+    if (simScene) simScene.group.visible = showSimScene;
+  }
+
   function frameCloudObject(cloud) {
     if (!cloud || typeof onCamera !== "function") return;
-    cloud.geometry.computeBoundingBox();
-    const box = cloud.geometry.boundingBox;
+    let box;
+    if (cloud.geometry) {
+      cloud.geometry.computeBoundingBox();
+      box = cloud.geometry.boundingBox;
+    } else {
+      box = new THREE.Box3().setFromObject(cloud);
+    }
     if (!box || box.isEmpty()) return;
     const center = new THREE.Vector3();
     const size = new THREE.Vector3();
@@ -224,6 +246,35 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     box.getSize(size);
     const span = Math.max(12, Math.hypot(size.x, size.z) * 0.95);
     onCamera({ target: center, distance: Math.min(220, span) });
+  }
+
+  function refreshSimScene() {
+    const requestedMap = latest.coop_map || "";
+    if (simScenePending || simSceneSource === requestedMap || simSceneFailedFor === requestedMap) return;
+    if (!requestedMap) {
+      clearSimScene();
+      simSceneSource = "";
+      return;
+    }
+    simScenePending = true;
+    get("/api/map/mujoco_scene").then((data) => {
+      clearSimScene();
+      if (data?.available && data.xml) {
+        simScene = buildMujocoScene(data);
+        if (simScene) {
+          root.add(simScene.group);
+          applySimSceneVisibility();
+        }
+      }
+      simSceneSource = requestedMap;
+      simSceneFailedFor = "";
+      if (!pointCloud && !groundCloud && simScene) {
+        frameCloudObject(simScene.group);
+      }
+      render();
+    }).catch(() => {
+      simSceneFailedFor = requestedMap;
+    }).finally(() => { simScenePending = false; });
   }
 
   function refreshMap() {
@@ -324,15 +375,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     for (const [name, color] of Object.entries(colors)) {
       const data = latest.vehicles?.[name] || {};
       const pose = flags.showVehicle === false ? null : data.pose;
-      marker(robots, name, () => vehicleModel(pose, color), pose, 0);
-      if (!robotLabels.has(name)) {
-        const caption = labelSprite(names[name], color);
-        robots.add(caption);
-        robotLabels.set(name, caption);
-      }
-      const caption = robotLabels.get(name);
-      caption.visible = Boolean(pose);
-      if (pose) caption.position.copy(toThree(pose.x, pose.y, pose.z + 1.15));
+      marker(robots, name, () => vehicleModel(pose, color, name), pose, 0);
       line(name + "/path", data.path || [], color, 1, flags.showPaths !== false);
       line(name + "/trajectory", data.trajectory || [], color, 0.8, flags.showTrajectory !== false);
       line(name + "/probe", data.probe || [], 0x22c55e, 0.72, flags.showTrajectory !== false);
@@ -349,8 +392,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         disposeObjectTree(child);
       }
       for (const item of combined) {
-        const color = item._draft ? 0xcbd5e1 :
-          (item.status === 1 ? (colors[item.assigned_robot] || taskColors[1]) : (taskColors[item.status] ?? 0x94a3b8));
+        const color = item._draft ? 0xef4444 : (taskColors[item.status] ?? 0xef4444);
         taskMarkers.add(makeTaskPin(item, toThree, color, item._draft));
       }
       taskSignature = signature;
@@ -898,8 +940,11 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     setFocus,
     get mission() { return latest.mission; },
     get mapObject() { return pointCloud; },
-    get groundObject() { return groundCloud || pointCloud; },
-    frameAll() { frameCloudObject(pointCloud || groundCloud); },
+    get groundObject() {
+      if (showSimScene && simScene?.floorMeshes?.length) return simScene.floorMeshes[0];
+      return groundCloud || pointCloud;
+    },
+    frameAll() { frameCloudObject(pointCloud || groundCloud || (showSimScene ? simScene?.group : null)); },
     push(pose) {
       if (latest.mission?.status === 1) {
         setFeedback("请先暂停协同任务再添加目标点", "err");
@@ -925,6 +970,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       if (hudBar) hudBar.hidden = !visible;
       if (visible) {
         refreshMap();
+        refreshSimScene();
         updatePanel(data);
         paint(flags);
       }
@@ -1068,7 +1114,13 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       });
 
       document.getElementById("coopResetView")?.addEventListener("click", () => {
-        frameCloudObject(pointCloud || groundCloud);
+        frameCloudObject(pointCloud || groundCloud || (showSimScene ? simScene?.group : null));
+      });
+
+      document.getElementById("dualSimSceneLayer")?.addEventListener("change", (event) => {
+        showSimScene = event.target.checked;
+        applySimSceneVisibility();
+        render();
       });
 
       document.getElementById("dualPriorMapLayer")?.addEventListener("change", (event) => {

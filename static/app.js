@@ -4,6 +4,7 @@ import { initTrackRefraction } from "./track-refraction.js";
 import { createSegmentedControl } from "./segmented-control.js";
 import { TfGraphView, formatTfAge } from "./tf-graph.js";
 import { createDualView } from "./dual.js";
+import { buildMujocoScene } from "./mujoco-scene.js";
 
 // --- Glass strength preference
 // Glass Strength is an explicit, browser-local appearance choice. It lives in
@@ -260,6 +261,7 @@ const mappingExplorationPathGroup = new THREE.Group();
 const mappingWaypointGroup = new THREE.Group();
 const mappingVehicleGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
+const singleSimSceneGroup = new THREE.Group();
 const dualView = createDualView({
   post: postJson, get: getJson, toThree: rosToThree, makeCloud: makePointCloud, marker: updateMarkerSlot,
   vehicleModel: makeVehicleMarker, render: ensureMapRenderLoop, stop: stopTeleop,
@@ -283,6 +285,7 @@ scene.add(
   mappingWaypointGroup,
   mappingVehicleGroup,
   perceptionWindowGroup,
+  singleSimSceneGroup,
   dualView.root,
 );
 
@@ -294,6 +297,58 @@ scene.add(new THREE.HemisphereLight(0xffffff, 0x223044, 1.15));
 const sun = new THREE.DirectionalLight(0xffffff, 1.4);
 sun.position.set(20, 38, 12);
 scene.add(sun);
+const fillLight = new THREE.DirectionalLight(0xdbeafe, 0.48);
+fillLight.position.set(-25, 22, -18);
+scene.add(fillLight);
+
+let singleSimScene = null;
+let singleSimSceneSource = "";
+let singleSimSceneFailedFor = "";
+let singleSimScenePending = false;
+let showSingleSimScene = true;
+
+function clearSingleSimScene() {
+  if (singleSimScene) {
+    singleSimSceneGroup.remove(singleSimScene.group);
+    singleSimScene.dispose();
+    singleSimScene = null;
+  }
+}
+
+function applySingleSimSceneVisibility() {
+  const isDual = state.vehicle?.active === "dual";
+  singleSimSceneGroup.visible = state.view === "3d" && !isDual && showSingleSimScene;
+}
+
+function refreshSingleSimScene(selectedMap) {
+  const requested = selectedMap || "";
+  if (singleSimScenePending || singleSimSceneSource === requested || singleSimSceneFailedFor === requested) {
+    return;
+  }
+  if (!requested) {
+    clearSingleSimScene();
+    singleSimSceneSource = "";
+    return;
+  }
+  singleSimScenePending = true;
+  getJson("/api/map/mujoco_scene").then((data) => {
+    clearSingleSimScene();
+    if (data?.available && data.xml) {
+      singleSimScene = buildMujocoScene(data);
+      if (singleSimScene) {
+        singleSimSceneGroup.add(singleSimScene.group);
+      }
+    }
+    singleSimSceneSource = requested;
+    singleSimSceneFailedFor = "";
+    applySingleSimSceneVisibility();
+    ensureMapRenderLoop();
+  }).catch(() => {
+    singleSimSceneFailedFor = requested;
+  }).finally(() => {
+    singleSimScenePending = false;
+  });
+}
 
 function rosToThree(x, y, z = 0) {
   return new THREE.Vector3(x, z, -y);
@@ -769,6 +824,9 @@ function goalSurfaceIntersection(event) {
     const layer = LAYERS[name];
     if (layer && layer.enabled && layer.object) objects.push(layer.object);
   }
+  if (showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
+    objects.push(...singleSimScene.floorMeshes);
+  }
   if (!objects.length) return null;
   const hits = raycaster.intersectObjects(objects, false);
   return hits.length ? hits[0].point : null;
@@ -784,6 +842,9 @@ function initialPoseSurfaceIntersection(event) {
     const objects = layers.map((name) => LAYERS[name])
       .filter((layer) => layer?.enabled && layer.object)
       .map((layer) => layer.object);
+    if (layers[0] === "mapground" && showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
+      objects.push(...singleSimScene.floorMeshes);
+    }
     const [hit] = raycaster.intersectObjects(objects, false);
     if (!hit) continue;
     if (!hit.object.isPoints || hit.index === undefined) return hit.point;
@@ -799,7 +860,7 @@ function selectionIntersection(event) {
     setMapPickRay(event);
     const pickTarget = dualView.groundObject || dualView.mapObject;
     if (pickTarget) {
-      const [hit] = raycaster.intersectObject(pickTarget, false);
+      const [hit] = raycaster.intersectObject(pickTarget, true);
       if (hit) {
         if (!hit.object.isPoints || hit.index === undefined) return hit.point;
         return hit.object.localToWorld(new THREE.Vector3().fromBufferAttribute(
@@ -1240,9 +1301,169 @@ function makeArrowMarker(pose, color) {
   return group;
 }
 
-function makeVehicleMarker(pose, color = 0x32d74b) {
+function makeRoundedRectShape(length, width, radius) {
+  const halfL = length / 2;
+  const halfW = width / 2;
+  const r = Math.max(0.001, Math.min(radius, halfL - 0.001, halfW - 0.001));
+  const shape = new THREE.Shape();
+  shape.moveTo(-halfL + r, -halfW);
+  shape.lineTo(halfL - r, -halfW);
+  shape.absarc(halfL - r, -halfW + r, r, -Math.PI / 2, 0, false);
+  shape.lineTo(halfL, halfW - r);
+  shape.absarc(halfL - r, halfW - r, r, 0, Math.PI / 2, false);
+  shape.lineTo(-halfL + r, halfW);
+  shape.absarc(-halfL + r, halfW - r, r, Math.PI / 2, Math.PI, false);
+  shape.lineTo(-halfL, -halfW + r);
+  shape.absarc(-halfL + r, -halfW + r, r, Math.PI, Math.PI * 1.5, false);
+  return shape;
+}
+
+function makeExtrudedShellGeometry(length, width, height, radius, bevel = 0.008) {
+  const shape = makeRoundedRectShape(length, width, radius);
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: height,
+    bevelEnabled: bevel > 0,
+    bevelThickness: bevel,
+    bevelSize: bevel,
+    bevelSegments: 2,
+    curveSegments: 16,
+  });
+  geometry.rotateX(-Math.PI / 2);
+  return geometry;
+}
+
+function makeDiffDriveVehicleMarker(pose, color = 0x32d74b) {
   const group = new THREE.Group();
-  const baseLinkHeight = 0.36;
+  const baseLinkHeight = 0.0;
+  const px = Number.isFinite(Number(pose && pose.x)) ? Number(pose.x) : 0;
+  const py = Number.isFinite(Number(pose && pose.y)) ? Number(pose.y) : 0;
+  const pz = Number.isFinite(Number(pose && pose.z)) ? Number(pose.z) : 0;
+  const yaw = Number.isFinite(Number(pose && pose.yaw)) ? Number(pose.yaw) : 0;
+  group.position.copy(rosToThree(px, py, pz));
+  group.quaternion.set(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2));
+
+  const ownedResources = [];
+  const ownGeo = (geometry) => {
+    ownedResources.push(geometry);
+    return geometry;
+  };
+  const ownMat = (material) => {
+    ownedResources.push(material);
+    return material;
+  };
+  const addPart = (geometry, material, x, y, z, rx = 0, ry = 0, rz = 0) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y - baseLinkHeight, z);
+    mesh.rotation.x = rx;
+    mesh.rotation.y = ry;
+    mesh.rotation.z = rz;
+    group.add(mesh);
+    return mesh;
+  };
+
+  const skirtMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x1b222c, roughness: 0.78, metalness: 0.2 }),
+  );
+  const shellMaterial = ownMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xe2eaf2,
+      roughness: 0.34,
+      metalness: 0.3,
+      emissive: 0x162230,
+    }),
+  );
+  const topCoverMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x2f3b4d, roughness: 0.45, metalness: 0.4 }),
+  );
+  const beltMaterial = ownMat(new THREE.MeshBasicMaterial({ color }));
+  const tireMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x181d24, roughness: 0.85 }),
+  );
+  const hubMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.65, roughness: 0.3 }),
+  );
+  const casterMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7, metalness: 0.3 }),
+  );
+  const rackMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b4656, roughness: 0.5, metalness: 0.45 }),
+  );
+  const lidarHousingMaterial = ownMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.5 }),
+  );
+  const lidarRingMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+  const headlightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xe0f7ff }));
+  const taillightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xff453a }));
+  const ringMaterial = ownMat(
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55 }),
+  );
+
+  // DT01 Pro rounded differential AMR silhouette: skirt, main shell, glowing belt, top cover.
+  addPart(ownGeo(makeExtrudedShellGeometry(0.73, 0.454, 0.04, 0.14, 0.004)), skirtMaterial, 0, 0.055, 0);
+  addPart(ownGeo(makeExtrudedShellGeometry(0.72, 0.442, 0.13, 0.135, 0.008)), shellMaterial, 0, 0.095, 0);
+  addPart(ownGeo(makeExtrudedShellGeometry(0.728, 0.45, 0.036, 0.138, 0.002)), beltMaterial, 0, 0.225, 0);
+  addPart(ownGeo(makeExtrudedShellGeometry(0.70, 0.43, 0.055, 0.128, 0.008)), topCoverMaterial, 0, 0.261, 0);
+
+  // Two central differential drive wheels + metallic hubs.
+  const driveTireGeo = ownGeo(new THREE.CylinderGeometry(0.095, 0.095, 0.055, 22));
+  const driveHubGeo = ownGeo(new THREE.CylinderGeometry(0.052, 0.052, 0.062, 16));
+  for (const wz of [-0.24, 0.24]) {
+    addPart(driveTireGeo, tireMaterial, 0, 0.095, wz, Math.PI / 2, 0, 0);
+    addPart(driveHubGeo, hubMaterial, 0, 0.095, wz, Math.PI / 2, 0, 0);
+  }
+
+  // Four small corner caster wheels.
+  const casterGeo = ownGeo(new THREE.CylinderGeometry(0.042, 0.042, 0.028, 14));
+  for (const cx of [-0.23, 0.23]) {
+    for (const cz of [-0.145, 0.145]) {
+      addPart(casterGeo, casterMaterial, cx, 0.042, cz, Math.PI / 2, 0, 0);
+    }
+  }
+
+  // Front LED visor strip and rear red status bar.
+  addPart(ownGeo(new THREE.BoxGeometry(0.03, 0.036, 0.22)), headlightMaterial, 0.362, 0.165, 0);
+  addPart(ownGeo(new THREE.BoxGeometry(0.028, 0.032, 0.18)), taillightMaterial, -0.362, 0.165, 0);
+
+  // Compact 4-post sensor rack + top plate + Hesai LiDAR head (0.46m above ground).
+  const postGeo = ownGeo(new THREE.BoxGeometry(0.018, 0.10, 0.018));
+  for (const rx of [-0.085, 0.085]) {
+    for (const rz of [-0.085, 0.085]) {
+      addPart(postGeo, rackMaterial, rx, 0.365, rz);
+    }
+  }
+  addPart(ownGeo(new THREE.BoxGeometry(0.22, 0.014, 0.20)), rackMaterial, 0, 0.415, 0);
+  addPart(ownGeo(new THREE.CylinderGeometry(0.072, 0.072, 0.088, 20)), lidarHousingMaterial, 0.01, 0.46, 0);
+  addPart(ownGeo(new THREE.CylinderGeometry(0.075, 0.075, 0.028, 20)), lidarRingMaterial, 0.01, 0.46, 0);
+
+  // Tighter differential ground footprint ring.
+  addPart(
+    ownGeo(new THREE.TorusGeometry(0.54, 0.026, 10, 48)),
+    ringMaterial,
+    0,
+    0.008,
+    0,
+    Math.PI / 2,
+    0,
+    0,
+  );
+
+  group.userData.vehicleType = "diff_drive";
+  group.userData.markerBodyRotatesYaw = true;
+  group.userData.markerDirection = new THREE.Vector3(
+    Math.cos(yaw),
+    0,
+    -Math.sin(yaw),
+  ).normalize();
+  group.userData.markerOwnedResources = ownedResources;
+  return group;
+}
+
+function makeVehicleMarker(pose, color = 0x32d74b, vehicleType = "ackermann") {
+  if (vehicleType === "diff_drive" || vehicleType === "differential") {
+    return makeDiffDriveVehicleMarker(pose, color);
+  }
+  const group = new THREE.Group();
+  const baseLinkHeight = 0.296;
   const px = Number.isFinite(Number(pose && pose.x)) ? Number(pose.x) : 0;
   const py = Number.isFinite(Number(pose && pose.y)) ? Number(pose.y) : 0;
   const pz = Number.isFinite(Number(pose && pose.z)) ? Number(pose.z) : 0;
@@ -1302,9 +1523,6 @@ function makeVehicleMarker(pose, color = 0x32d74b) {
   const lidarRingMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
   const headlightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xe0f7ff }));
   const taillightMaterial = ownMat(new THREE.MeshBasicMaterial({ color: 0xff453a }));
-  const headingMaterial = ownMat(
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 }),
-  );
   const ringMaterial = ownMat(
     new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55 }),
   );
@@ -1326,20 +1544,20 @@ function makeVehicleMarker(pose, color = 0x32d74b) {
     }
   }
 
-  // Mast and Hesai spinning LiDAR head with cyan optical band.
-  addPart(ownGeo(new THREE.CylinderGeometry(0.032, 0.04, 0.18, 12)), mastMaterial, 0.08, 0.60, 0);
+  // Mast and Hesai spinning LiDAR head with cyan optical band (0.68m above ground).
+  addPart(ownGeo(new THREE.CylinderGeometry(0.032, 0.04, 0.15, 12)), mastMaterial, 0.08, 0.585, 0);
   addPart(
-    ownGeo(new THREE.CylinderGeometry(0.085, 0.085, 0.11, 20)),
+    ownGeo(new THREE.CylinderGeometry(0.085, 0.085, 0.10, 20)),
     lidarHousingMaterial,
     0.08,
-    0.72,
+    0.68,
     0,
   );
   addPart(
-    ownGeo(new THREE.CylinderGeometry(0.088, 0.088, 0.035, 20)),
+    ownGeo(new THREE.CylinderGeometry(0.088, 0.088, 0.032, 20)),
     lidarRingMaterial,
     0.08,
-    0.72,
+    0.68,
     0,
   );
 
@@ -1351,28 +1569,19 @@ function makeVehicleMarker(pose, color = 0x32d74b) {
     addPart(taillightGeometry, taillightMaterial, -0.46, 0.30, lz);
   }
 
-  // Forward heading cone and subtle ground footprint ring.
-  addPart(
-    ownGeo(new THREE.ConeGeometry(0.12, 0.34, 12)),
-    headingMaterial,
-    0.80,
-    0.24,
-    0,
-    0,
-    0,
-    -Math.PI / 2,
-  );
+  // Subtle ground footprint ring.
   addPart(
     ownGeo(new THREE.TorusGeometry(0.78, 0.028, 10, 48)),
     ringMaterial,
     0,
-    0,
+    0.008,
     0,
     Math.PI / 2,
     0,
     0,
   );
 
+  group.userData.vehicleType = "ackermann";
   group.userData.markerBodyRotatesYaw = true;
   group.userData.markerDirection = new THREE.Vector3(
     Math.cos(yaw),
@@ -1399,12 +1608,21 @@ function updateTargetMarkers() {
   );
 }
 
+function activeSingleVehicleType() {
+  return state.vehicle?.active === "ackermann" ? "ackermann" : "diff_drive";
+}
+
 function updateVehicleMarker() {
   const pose = state.showVehicle ? state.odom?.vehicle_pose : null;
+  const vehicleType = activeSingleVehicleType();
+  if (vehicleGroup.userData.activeVehicleType !== vehicleType) {
+    clearGroup(vehicleGroup);
+    vehicleGroup.userData.activeVehicleType = vehicleType;
+  }
   updateMarkerSlot(
     vehicleGroup,
     "vehicle",
-    () => makeVehicleMarker(pose, 0x32d74b),
+    () => makeVehicleMarker(pose, 0x32d74b, vehicleType),
     pose,
     0,
   );
@@ -1412,10 +1630,15 @@ function updateVehicleMarker() {
 
 function updateMappingVehicleMarker() {
   const pose = state.showMappingVehicle ? state.mappingOdom?.vehicle_pose : null;
+  const vehicleType = activeSingleVehicleType();
+  if (mappingVehicleGroup.userData.activeVehicleType !== vehicleType) {
+    clearGroup(mappingVehicleGroup);
+    mappingVehicleGroup.userData.activeVehicleType = vehicleType;
+  }
   updateMarkerSlot(
     mappingVehicleGroup,
     "mapping-vehicle",
-    () => makeVehicleMarker(pose, 0x32d74b),
+    () => makeVehicleMarker(pose, 0x32d74b, vehicleType),
     pose,
     0,
   );
@@ -3708,6 +3931,7 @@ function updateStatus(data) {
   document.querySelector(".app")?.classList.toggle("dual-mode", isDual);
   if (isDual) {
     layerGroup.visible = pathGroup.visible = vehicleGroup.visible = false;
+    singleSimSceneGroup.visible = false;
     const focus = dualView.focus;
     dualView.update(data, state.view === "3d", state);
     updateNavigationControls(data.mission?.status === 1 || focus === "mission" ?
@@ -3716,6 +3940,10 @@ function updateStatus(data) {
     updateMappingJoystickToggle();
     updateDockControls();
     return;
+  }
+  applySingleSimSceneVisibility();
+  if (state.view === "3d") {
+    refreshSingleSimScene(data.selected_map || "");
   }
   updateDockControls();
   // Pose is applied only from the SSE snapshot/event.  A slower /api/state poll
@@ -6640,6 +6868,7 @@ function setTab(tab) {
   pathGroup.visible = tab === "3d" && !dual;
   markerGroup.visible = tab === "3d";
   vehicleGroup.visible = tab === "3d" && !dual;
+  applySingleSimSceneVisibility();
   mappingLayerGroup.visible = tab === "mapping";
   mappingPathGroup.visible = tab === "mapping";
   mappingExplorationPathGroup.visible = tab === "mapping";
@@ -7029,6 +7258,11 @@ function attachEvents() {
   document.getElementById("perceptionWindowLayer").addEventListener("change", (event) => {
     state.showPerceptionWindow = event.target.checked;
     updatePerceptionWindow();
+  });
+  document.getElementById("simSceneLayer")?.addEventListener("change", (event) => {
+    showSingleSimScene = event.target.checked;
+    applySingleSimSceneVisibility();
+    ensureMapRenderLoop();
   });
   document.querySelectorAll("input[data-mapping-layer]").forEach((input) => {
     input.addEventListener("change", () => {

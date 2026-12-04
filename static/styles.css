@@ -1992,24 +1992,22 @@ button.stop-log:disabled:hover,
   color: var(--text-secondary);
 }
 
+.coop-task-pill[data-tone="pending"],
+.coop-task-pill[data-tone="reassigned"],
+.coop-task-pill[data-tone="failed"],
+.coop-task-pill[data-tone="canceled"] {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
 .coop-task-pill[data-tone="active"] {
-  background: var(--diff-soft);
-  color: var(--diff-color);
+  background: rgba(249, 115, 22, 0.18);
+  color: #f97316;
 }
 
 .coop-task-pill[data-tone="done"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.coop-task-pill[data-tone="reassigned"] {
-  background: rgba(168, 85, 247, 0.16);
-  color: #a855f7;
-}
-
-.coop-task-pill[data-tone="failed"] {
-  background: var(--bad-soft);
-  color: var(--bad);
+  background: rgba(34, 197, 94, 0.16);
+  color: #22c55e;
 }
 
 .coop-task-owner,
