@@ -159,7 +159,6 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let groundCloud = null;
   let showPriorMap = true;
   let showExternalObstacles = true;
-  let timeModeInitialized = false;
   let mapSource = "";
   let mapFailedFor = "";
   let mapPending = false;
@@ -729,17 +728,10 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
 
   function updatePanel(data) {
     if (typeof data.use_sim_time === "boolean") {
-      const selection = document.getElementById("coopTimeMode");
-      const apply = document.getElementById("coopApplyTimeMode");
       const status = document.getElementById("coopTimeModeStatus");
-      if (!timeModeInitialized) {
-        selection.value = data.use_sim_time ? "simulation" : "system";
-        selection.disabled = apply.disabled = false;
-        timeModeInitialized = true;
-      }
-      const message = data.time_mode_apply_required ? "请重新应用时间模式" :
-        data.use_sim_time && !data.sim_clock_ready ? "仿真时间 · 等待 /clock" :
-        data.use_sim_time ? "Web 使用仿真时间" : "Web 使用系统时间";
+      const mode = data.use_sim_time ? "仿真时间" : "系统时间";
+      const message = data.use_sim_time && !data.sim_clock_ready ? `${mode} · 等待 /clock` :
+        data.time_mode_synced ? mode : `${mode} · 等待车端同步`;
       if (status.textContent !== message) status.textContent = message;
       status.hidden = false;
     }
@@ -970,18 +962,6 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         void performed(() => both("start")));
       document.getElementById("coopStopBoth").addEventListener("click", () =>
         void performed(() => both("stop")));
-      const timeMode = document.getElementById("coopTimeMode");
-      const applyTimeMode = document.getElementById("coopApplyTimeMode");
-      applyTimeMode.addEventListener("click", async () => {
-        timeMode.disabled = applyTimeMode.disabled = true;
-        try {
-          await performed(() => post("/api/coop/time-mode", {
-            use_sim_time: timeMode.value === "simulation",
-          }));
-        } finally {
-          timeMode.disabled = applyTimeMode.disabled = false;
-        }
-      });
 
       document.getElementById("coopPrimaryAction")?.addEventListener("click", (event) => {
         const mode = event.currentTarget.dataset.mode;

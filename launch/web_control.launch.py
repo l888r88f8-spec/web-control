@@ -1,6 +1,6 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetLaunchConfiguration
+from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
@@ -11,10 +11,17 @@ def generate_launch_description():
     config_file = LaunchConfiguration("config_file")
     mode = LaunchConfiguration("mode")
     start_coordinator = LaunchConfiguration("start_coordinator")
+    use_sim_time = LaunchConfiguration("use_sim_time")
 
     return LaunchDescription(
         [
             DeclareLaunchArgument("mode", default_value="single", choices=["single", "dual"]),
+            DeclareLaunchArgument(
+                "use_sim_time",
+                default_value="false",
+                choices=["true", "false"],
+                description="Use simulation time for dual-vehicle navigation.",
+            ),
             DeclareLaunchArgument(
                 "start_coordinator",
                 default_value="true",
@@ -31,6 +38,16 @@ def generate_launch_description():
                 ),
                 description="YAML parameter file for web_control.",
             ),
+            SetLaunchConfiguration(
+                "web_use_sim_time",
+                EnvironmentVariable("USE_SIM_TIME", default_value="false"),
+                condition=LaunchConfigurationEquals("mode", "single"),
+            ),
+            SetLaunchConfiguration(
+                "web_use_sim_time",
+                use_sim_time,
+                condition=LaunchConfigurationEquals("mode", "dual"),
+            ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution([
@@ -39,6 +56,7 @@ def generate_launch_description():
                         "coop_coordinator.launch.py",
                     ]),
                 ),
+                launch_arguments={"use_sim_time": use_sim_time}.items(),
                 condition=IfCondition(PythonExpression([
                     "'", mode, "' == 'dual' and '", start_coordinator, "' == 'true'",
                 ])),
@@ -52,10 +70,11 @@ def generate_launch_description():
                 arguments=[PythonExpression(["'--dual' if '", mode, "' == 'dual' else ''"])],
                 parameters=[
                     {"use_sim_time": ParameterValue(
-                        EnvironmentVariable("USE_SIM_TIME", default_value="false"),
+                        LaunchConfiguration("web_use_sim_time"),
                         value_type=bool,
                     )},
                     config_file,
+                    {"cooperative_use_sim_time": ParameterValue(use_sim_time, value_type=bool)},
                 ],
             ),
         ]

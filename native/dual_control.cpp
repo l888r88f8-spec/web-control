@@ -189,6 +189,8 @@ struct Vehicle
   Clock::time_point process_received{};
   MotionState motion;
   Clock::time_point motion_received{};
+  Clock::time_point motion_report_received{};
+  bool motion_report_active = false;
   RobotHealthStatus health;
   Clock::time_point health_received{};
   MppiSafetyScale safety;
@@ -211,11 +213,18 @@ class DualControl::Impl
 public:
   explicit Impl(rclcpp::Node & node, const TfTree & tf)
   : node_(node), tf_(tf),
+    use_sim_time_(node.declare_parameter<bool>(
+      "cooperative_use_sim_time", node.get_parameter("use_sim_time").as_bool())),
     mission_client_(node.create_client<MissionControl>("/coop/mission/control")),
     tasks_client_(node.create_client<SetMission>("/coop/mission/set_tasks")),
     teleop_deadzone_(node.has_parameter("teleop_deadzone") ?
       std::clamp(node.get_parameter("teleop_deadzone").as_double(), 0.0, 0.99) : 0.08)
   {
+    if (node_.get_parameter("use_sim_time").as_bool() != use_sim_time_ &&
+      !node_.set_parameter(rclcpp::Parameter("use_sim_time", use_sim_time_)).successful)
+    {
+      throw std::runtime_error("could not set the Web clock from the cooperative launch setting");
+    }
     for (const auto * name : {"/coop_mission_coordinator", "/peer_obstacle_bridge",
       "/diff_drive/motion_guard", "/diff_drive/process_agent",
       "/ackermann/motion_guard", "/ackermann/process_agent"})
@@ -242,6 +251,10 @@ public:
     for (auto & vehicle : vehicles_) {
       setup_vehicle(vehicle);
     }
+    // Keep parameter service responses on the default callback group.
+    time_mode_group_ = node_.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    time_mode_timer_ = node_.create_wall_timer(1s, [this]() {sync_time_mode_at_startup();},
+        time_mode_group_);
   }
 
   void setup_vehicle(Vehicle & vehicle)
@@ -255,7 +268,7 @@ public:
       (record_path.parent_path() /
       (record_path.stem().string() + "_dual_" + vehicle.name + record_path.extension().string())).string();
     options.append_parameter_override("navigation_record_path", named_record);
-    options.append_parameter_override("use_sim_time", node_.get_parameter("use_sim_time").as_bool());
+    options.append_parameter_override("use_sim_time", use_sim_time_);
     options.append_parameter_override("initialpose_topic", prefix + "/initialpose");
     options.append_parameter_override("goal_topic", prefix + "/goal_pose_3d");
     options.append_parameter_override("cancel_goal_service", prefix + "/p2p_move_base/_action/cancel_goal");
@@ -287,10 +300,14 @@ public:
     subscriptions.push_back(node_.create_subscription<MotionState>(
       prefix + "/coop/motion_state", rclcpp::SensorDataQoS().keep_last(1),
       [this, &vehicle](const MotionState & msg) {
-        if (fresh(msg.stamp)) {
-          std::lock_guard<std::mutex> lock(state_mutex_);
+        const bool current = fresh(msg.stamp);
+        const auto now = Clock::now();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        vehicle.motion_report_received = now;
+        vehicle.motion_report_active = msg.nav_permitted || msg.manual_active;
+        if (current) {
           vehicle.motion = msg;
-          vehicle.motion_received = Clock::now();
+          vehicle.motion_received = now;
         }
       }));
     subscriptions.push_back(node_.create_subscription<RobotHealthStatus>(
@@ -474,9 +491,10 @@ public:
     }
     const auto name = focus == "ackermann" ? focus : "diff_drive";
     return {{"map_frame", "map"}, {"server_time", wall_time()},
-      {"use_sim_time", node_.get_parameter("use_sim_time").as_bool()},
-      {"sim_clock_ready", now - sim_clock_received_ <= 2s},
-      {"time_mode_apply_required", time_mode_apply_required_.load()},
+      {"use_sim_time", use_sim_time_},
+      {"sim_clock_ready", sim_clock_received_ != Clock::time_point{} &&
+        now - sim_clock_received_ <= 2s},
+      {"time_mode_synced", time_mode_synced_.load()},
       {"selected_map", selected_map.value_or("")},
       {"odom", {{"vehicle_pose", vehicles[name]["pose"]}}},
       {"vehicles", std::move(vehicles)}, {"mission", mission_state_unlocked()}};
@@ -535,47 +553,82 @@ public:
     return modes;
   }
 
-  std::optional<HttpResponse> verify_time_mode()
+  void sync_time_mode_at_startup()
   {
-    if (time_mode_apply_required_) {
-      return reply(false, "请在启停页面重新应用时间模式", 409);
+    if (time_mode_synced_) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto now = Clock::now();
+      if (mission_received_ == Clock::time_point{} || now - mission_received_ > 3s ||
+        std::any_of(vehicles_.begin(), vehicles_.end(), [now](const auto & vehicle) {
+          return vehicle.process_received == Clock::time_point{} ||
+                 now - vehicle.process_received > 3s;
+        }))
+      {
+        return;
+      }
+    }
+    std::unique_lock<std::mutex> lock(command_mutex_, std::try_to_lock);
+    if (lock.owns_lock() && !time_mode_synced_) {
+      confirm_time_mode();
+    }
+  }
+
+  std::optional<HttpResponse> confirm_time_mode()
+  {
+    time_mode_synced_ = false;
+    if (node_.get_parameter("use_sim_time").as_bool() != use_sim_time_ ||
+      std::any_of(vehicles_.begin(), vehicles_.end(), [this](const auto & vehicle) {
+        return vehicle.node->get_parameter("use_sim_time").as_bool() != use_sim_time_;
+      }))
+    {
+      return reply(false, "Web 节点的时间模式与启动参数不同，请停止任务后重新启动双车 Web", 409);
     }
     const auto modes = read_time_modes();
     if (modes.error) {
       return modes.error;
     }
-    const auto use_sim_time = node_.get_parameter("use_sim_time").as_bool();
-    for (std::size_t i = 0; i < modes.values.size(); ++i) {
-      if (modes.values[i] != use_sim_time) {
-        time_mode_apply_required_ = true;
-        return reply(false, time_mode_nodes_[i].name + " 的时间模式不同，请在启停页面重新应用", 409);
+    if (std::any_of(modes.values.begin(), modes.values.end(),
+      [this](bool enabled) {return enabled != use_sim_time_;}))
+    {
+      if (const auto error = synchronize_time_mode(modes.values)) {
+        return error;
       }
     }
-    for (const auto & vehicle : vehicles_) {
-      if (vehicle.node->get_parameter("use_sim_time").as_bool() != use_sim_time) {
-        time_mode_apply_required_ = true;
-        return reply(false, "Web 车端控制节点的时间模式不同，请在启停页面重新应用", 409);
-      }
+    time_mode_synced_ = true;
+    return std::nullopt;
+  }
+
+  std::optional<HttpResponse> verify_time_mode()
+  {
+    if (const auto error = confirm_time_mode()) {
+      return error;
     }
-    if (use_sim_time) {
+    return verify_sim_clock();
+  }
+
+  std::optional<HttpResponse> verify_sim_clock() const
+  {
+    if (use_sim_time_) {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      if (Clock::now() - sim_clock_received_ > 2s || node_.get_clock()->now().nanoseconds() == 0) {
+      if (sim_clock_received_ == Clock::time_point{} || Clock::now() - sim_clock_received_ > 2s ||
+        node_.get_clock()->now().nanoseconds() == 0)
+      {
         return reply(false, "尚未收到有效的 /clock，请启动或继续仿真", 409);
       }
     }
     return std::nullopt;
   }
 
-  HttpResponse apply_time_mode(const json & body)
+  std::optional<HttpResponse> synchronize_time_mode(const std::vector<bool> & previous)
   {
-    if (!body.contains("use_sim_time") || !body.at("use_sim_time").is_boolean()) {
-      return reply(false, "请选择系统时间或仿真时间", 400);
-    }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       const auto now = Clock::now();
       // Check reception time so an existing clock mismatch cannot hide a running task.
-      if (now - mission_received_ > 3s) {
+      if (mission_received_ == Clock::time_point{} || now - mission_received_ > 3s) {
         return reply(false, "等待协同调度器报告任务状态", 503);
       }
       if (mission_.mission_status == MissionState::RUNNING ||
@@ -585,29 +638,27 @@ public:
         return reply(false, "请先暂停或取消协同任务，并等待当前目标停止", 409);
       }
       for (const auto & vehicle : vehicles_) {
-        if (now - vehicle.process_received > 3s) {
+        if (vehicle.process_received == Clock::time_point{} || now - vehicle.process_received > 3s) {
           return reply(false, vehicle.name + " 进程代理未报告状态", 503);
+        }
+        if (vehicle.motion_report_received == Clock::time_point{} ||
+          now - vehicle.motion_report_received > 500ms)
+        {
+          return reply(false, vehicle.name + " 运动保护节点未报告状态", 503);
         }
         if (std::any_of(vehicle.processes.targets.begin(), vehicle.processes.targets.end(),
           [](const auto & target) {return target.running;}) ||
-          (now - vehicle.motion_received <= 500ms &&
-          (vehicle.motion.nav_permitted || vehicle.motion.manual_active)))
+          vehicle.motion_report_active)
         {
           return reply(false, "请停止车辆运动与两车的定位、导航和硬件进程", 409);
         }
       }
     }
-    const auto use_sim_time = body.at("use_sim_time").get<bool>();
-    const auto previous = read_time_modes();
-    if (previous.error) {
-      return *previous.error;
-    }
-    time_mode_apply_required_ = true;
-    const rclcpp::Parameter mode("use_sim_time", use_sim_time);
+    const rclcpp::Parameter mode("use_sim_time", use_sim_time_);
     auto set = std::make_shared<SetParametersAtomically::Request>();
     set->parameters = {mode.to_parameter_msg()};
-    for (std::size_t i = 0; i < previous.values.size(); ++i) {
-      if (previous.values[i] == use_sim_time) {
+    for (std::size_t i = 0; i < previous.size(); ++i) {
+      if (previous[i] == use_sim_time_) {
         continue;
       }
       const auto & target = time_mode_nodes_[i];
@@ -622,20 +673,11 @@ public:
       return *updated.error;
     }
     for (std::size_t i = 0; i < updated.values.size(); ++i) {
-      if (updated.values[i] != use_sim_time) {
+      if (updated.values[i] != use_sim_time_) {
         return reply(false, time_mode_nodes_[i].name + " 的时间模式尚未一致，请重试", 409);
       }
     }
-    for (const auto & vehicle : vehicles_) {
-      if (!vehicle.node->set_parameter(mode).successful) {
-        return reply(false, "无法更新 Web 车端控制节点的时间模式", 409);
-      }
-    }
-    if (!node_.set_parameter(mode).successful) {
-      return reply(false, "无法更新 Web 时间模式", 409);
-    }
-    time_mode_apply_required_ = false;
-    return reply(true, use_sim_time ? "双车已应用仿真时间" : "双车已应用系统时间", 200);
+    return std::nullopt;
   }
 
   HttpResponse mission_request(const HttpRequest & request)
@@ -754,7 +796,7 @@ public:
     cmd->action = body.value("action", std::string{});
     cmd->map_path = body.value("map_path", map.name.value_or(""));
     cmd->planner = body.value("planner", std::string("grid"));
-    cmd->use_sim = node_.get_parameter("use_sim_time").as_bool();
+    cmd->use_sim = use_sim_time_;
     if (cmd->action == "start" || cmd->action == "restart") {
       if (const auto error = verify_time_mode()) {
         return *error;
@@ -827,6 +869,11 @@ public:
     const bool zero = joystick &&
       std::isfinite(throttle) && std::isfinite(steering) &&
       std::abs(throttle) < teleop_deadzone_ && std::abs(steering) < teleop_deadzone_;
+    if (joystick && !zero) {
+      if (const auto error = verify_sim_clock()) {
+        return *error;
+      }
+    }
     bool running, available, handoff, guard_available;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -861,13 +908,12 @@ public:
       }
     }
     const bool authorize = request.path == "/api/goal" || request.path == "/api/navigation/resume";
-    if ((authorize || (joystick && !zero)) && time_mode_apply_required_) {
-      return reply(false, "请在启停页面重新应用时间模式", 409);
-    }
-    if (authorize) {
-      if (const auto error = verify_time_mode()) {
+    if (authorize || (joystick && !zero && !time_mode_synced_)) {
+      if (const auto error = authorize ? verify_time_mode() : confirm_time_mode()) {
         return *error;
       }
+    }
+    if (authorize) {
       if (!handoff) {
         return reply(false, "wait for the current motion to stop", 409);
       }
@@ -899,9 +945,8 @@ public:
       return HttpResponse::json(state(query(request, "robot"), map.name));
     }
     const bool mission = path == "/api/coop/mission";
-    const bool clock_mode = path == "/api/coop/time-mode";
     const bool process_route = path == "/api/coop/process" || path == "/api/coop/process/logs";
-    if (!mission && !process_route && !clock_mode && !control_path(path)) {
+    if (!mission && !process_route && !control_path(path)) {
       return std::nullopt;
     }
     if (request.method == "POST" && !request.body.is_object()) {
@@ -930,9 +975,6 @@ public:
         return reply(false, "another vehicle command is pending", 409);
       }
     }
-    if (clock_mode) {
-      return apply_time_mode(request.body);
-    }
     if (process_route) {
       return process_request(request, map);
     }
@@ -941,11 +983,14 @@ public:
 
   rclcpp::Node & node_;
   const TfTree & tf_;
+  const bool use_sim_time_;
   std::array<Vehicle, 2> vehicles_{Vehicle("diff_drive"), Vehicle("ackermann")};
   mutable std::mutex state_mutex_;
   std::mutex command_mutex_;
   std::vector<TimeModeNode> time_mode_nodes_;
-  std::atomic_bool time_mode_apply_required_{false};
+  std::atomic_bool time_mode_synced_{false};
+  rclcpp::CallbackGroup::SharedPtr time_mode_group_;
+  rclcpp::TimerBase::SharedPtr time_mode_timer_;
   Clock::time_point sim_clock_received_{};
   rclcpp::Subscription<rosgraph_msgs::msg::Clock>::SharedPtr clock_sub_;
   MissionState mission_;
@@ -973,6 +1018,7 @@ void DualControl::attach(rclcpp::Executor & executor)
 
 void DualControl::shutdown()
 {
+  impl_->time_mode_timer_->cancel();
   for (auto & vehicle : impl_->vehicles_) {
     vehicle.robot->shutdown();
   }
