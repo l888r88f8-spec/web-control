@@ -9,12 +9,14 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 #include <dddmr_coop_msgs/msg/mission_state.hpp>
 #include <dddmr_coop_msgs/msg/motion_state.hpp>
 #include <dddmr_coop_msgs/msg/mppi_safety_scale.hpp>
 #include <dddmr_coop_msgs/msg/process_status.hpp>
 #include <dddmr_coop_msgs/msg/robot_health_status.hpp>
+#include <dddmr_coop_msgs/msg/robot_summary.hpp>
 #include <dddmr_coop_msgs/srv/get_process_logs.hpp>
 #include <dddmr_coop_msgs/srv/mission_control.hpp>
 #include <dddmr_coop_msgs/srv/process_control.hpp>
@@ -440,6 +442,26 @@ public:
     return Clock::now() - mission_received_ <= 3s && fresh(mission_.stamp);
   }
 
+  const dddmr_coop_msgs::msg::RobotSummary * find_summary(const std::string & name) const
+  {
+    const auto summary = std::find_if(mission_.vehicles.begin(), mission_.vehicles.end(),
+        [&](const auto & item) {return item.robot_id == name;});
+    return summary == mission_.vehicles.end() ? nullptr : &*summary;
+  }
+
+  std::pair<json, bool> vehicle_pose(
+    const Vehicle & vehicle, const dddmr_coop_msgs::msg::RobotSummary * summary) const
+  {
+    const auto tf = tf_.lookup_transform("map", vehicle.name + "/base_link");
+    if (tf && fresh(tf->header.stamp)) {
+      return {pose(tf->transform.translation, tf->transform.rotation), true};
+    }
+    if (summary && summary->pose_valid && fresh(summary->pose.header.stamp)) {
+      return {pose(summary->pose.pose.position, summary->pose.pose.orientation), false};
+    }
+    return {nullptr, false};
+  }
+
   json state(const std::string & focus, const std::optional<std::string> & selected_map) const
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -452,23 +474,18 @@ public:
         {"external_obstacles", json::array()}, {"active_task_id", 0},
         {"clock_skew_sec", 0.0}, {"processes", json::object()}, {"agent_online", false}};
       data["navigation_control"] = vehicle.robot->status(selected_map).at("navigation_control");
-      const auto summary = std::find_if(mission_.vehicles.begin(), mission_.vehicles.end(),
-          [&](const auto & item) {return item.robot_id == vehicle.name;});
-      const bool summary_ok = summary != mission_.vehicles.end() && mission_available_unlocked();
+      const auto * summary = find_summary(vehicle.name);
+      const bool summary_ok = summary && mission_available_unlocked();
       if (summary_ok) {
         data.update({{"online", summary->online}, {"role", summary->role},
           {"health", summary->health_state}, {"confidence", summary->confidence},
           {"clock_skew_sec", summary->clock_skew_sec}, {"active_task_id", summary->active_task_id},
           {"completed_count", summary->completed_count}});
       }
-      const auto tf = tf_.lookup_transform("map", vehicle.name + "/base_link");
-      if (tf && fresh(tf->header.stamp)) {
-        data["pose"] = pose(tf->transform.translation, tf->transform.rotation);
+      auto [current_pose, has_fresh_tf] = vehicle_pose(vehicle, summary);
+      data["pose"] = std::move(current_pose);
+      if (has_fresh_tf) {
         data["online"] = true;
-      } else if (summary != mission_.vehicles.end() && summary->pose_valid &&
-        fresh(summary->pose.header.stamp))
-      {
-        data["pose"] = pose(summary->pose.pose.position, summary->pose.pose.orientation);
       }
       if (now - vehicle.health_received <= 3s && fresh(vehicle.health.stamp)) {
         data["health"] = vehicle.health.health_state;
@@ -967,6 +984,16 @@ public:
     const auto & path = request.path;
     if (path == "/api/coop/map" && request.method == "GET") {
       return map_request(map);
+    }
+    if (path == "/api/coop/poses" && request.method == "GET") {
+      json poses = json::object();
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (const auto & vehicle : vehicles_) {
+          poses[vehicle.name] = vehicle_pose(vehicle, find_summary(vehicle.name)).first;
+        }
+      }
+      return HttpResponse::json(std::move(poses));
     }
     if (request.method == "GET" && path == "/api/pose") {
       return HttpResponse::json(state(query(request, "robot"), map.name));

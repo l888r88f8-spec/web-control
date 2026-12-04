@@ -156,6 +156,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   const drafts = [];
   let nextId = 1;
   let latest = {};
+  let livePoses = null;
   let pointCloud = null;
   let groundCloud = null;
   let simScene = null;
@@ -370,12 +371,20 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     }
   }
 
+  function vehiclePose(name) {
+    return livePoses === null ? latest.vehicles?.[name]?.pose : livePoses[name];
+  }
+
+  function paintVehicle(name, flags) {
+    const pose = flags.showVehicle === false ? null : vehiclePose(name);
+    marker(robots, name, () => vehicleModel(pose, colors[name], name), pose, 0);
+  }
+
   function paint(flags = {}) {
     if (!root.visible) return;
     for (const [name, color] of Object.entries(colors)) {
       const data = latest.vehicles?.[name] || {};
-      const pose = flags.showVehicle === false ? null : data.pose;
-      marker(robots, name, () => vehicleModel(pose, color, name), pose, 0);
+      paintVehicle(name, flags);
       line(name + "/path", data.path || [], color, 1, flags.showPaths !== false);
       line(name + "/trajectory", data.trajectory || [], color, 0.8, flags.showTrajectory !== false);
       line(name + "/probe", data.probe || [], 0x22c55e, 0.72, flags.showTrajectory !== false);
@@ -595,7 +604,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
 
   function focusVehicle(name) {
     setFocus(name);
-    const pose = latest.vehicles?.[name]?.pose;
+    const pose = vehiclePose(name);
     if (pose && typeof onCamera === "function") {
       onCamera({ target: toThree(pose.x, pose.y, pose.z || 0), distance: 16 });
     }
@@ -674,7 +683,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
           v.online && conf !== null && conf < 0.7 && "定位置信度低", v.online && skew > 0.15 && "时钟偏差"];
         statusEl.textContent = alerts.filter(Boolean).join(" · ") || task;
       }
-      if (poseEl) poseEl.textContent = formatPoseCompact(v.pose);
+      if (poseEl) poseEl.textContent = formatPoseCompact(vehiclePose(name));
       if (metaEl) {
         const res = Number.isFinite(v.localization_residual) ? v.localization_residual : null;
         const parts = [conf !== null ? `置信度 ${Math.round(conf * 100)}%` : "置信度 --"];
@@ -974,6 +983,20 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         updatePanel(data);
         paint(flags);
       }
+    },
+    updatePoses(poses, flags) {
+      if (livePoses === poses) return;
+      livePoses = poses;
+      if (!root.visible) return;
+      for (const name of Object.keys(names)) {
+        paintVehicle(name, flags);
+        const poseEl = panel.querySelector(`[data-mini-details="${name}"] [data-mini-pose]`);
+        if (poseEl) {
+          const text = formatPoseCompact(vehiclePose(name));
+          if (poseEl.textContent !== text) poseEl.textContent = text;
+        }
+      }
+      render();
     },
     paint(flags) {
       paint(flags);

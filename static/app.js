@@ -1988,6 +1988,22 @@ async function pollState() {
   }
 }
 
+let dualPosePollInFlight = false;
+
+async function pollDualVehiclePoses() {
+  const isVisible = () => state.vehicle?.active === "dual" &&
+    state.view === "3d" && !document.hidden;
+  if (dualPosePollInFlight || !isVisible()) return;
+
+  dualPosePollInFlight = true;
+  try {
+    const poses = await getJson("/api/coop/poses").catch(() => null);
+    if (isVisible()) dualView.updatePoses(poses, state);
+  } finally {
+    dualPosePollInFlight = false;
+  }
+}
+
 async function pollLogs() {
   try {
     const url = `/api/logs?chassis=${lastLogSeq.chassis}&imu=${lastLogSeq.imu}&lidar=${lastLogSeq.lidar}&localization=${lastLogSeq.localization}&navigation=${lastLogSeq.navigation}&mapping=${lastLogSeq.mapping}&exploration=${lastLogSeq.exploration}`;
@@ -7527,6 +7543,7 @@ function start() {
   refreshLayerPreferences();
   setSidebarCollapsed(false);
   setInterval(pollState, 1000);
+  setInterval(pollDualVehiclePoses, 200);
   setInterval(pollMappingState, 1000);
   setInterval(pollLogs, 1000);
   setInterval(pollDiagnostics, 1000);
