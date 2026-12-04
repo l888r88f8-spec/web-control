@@ -1,8 +1,14 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetLaunchConfiguration
-from launch.conditions import IfCondition, LaunchConfigurationEquals
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch.substitutions import (
+    EnvironmentVariable,
+    EqualsSubstitution,
+    LaunchConfiguration,
+    PathJoinSubstitution,
+    PythonExpression,
+)
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
@@ -41,12 +47,12 @@ def generate_launch_description():
             SetLaunchConfiguration(
                 "web_use_sim_time",
                 EnvironmentVariable("USE_SIM_TIME", default_value="false"),
-                condition=LaunchConfigurationEquals("mode", "single"),
+                condition=IfCondition(EqualsSubstitution(mode, "single")),
             ),
             SetLaunchConfiguration(
                 "web_use_sim_time",
                 use_sim_time,
-                condition=LaunchConfigurationEquals("mode", "dual"),
+                condition=IfCondition(EqualsSubstitution(mode, "dual")),
             ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
