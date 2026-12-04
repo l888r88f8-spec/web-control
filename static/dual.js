@@ -157,6 +157,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let nextId = 1;
   let latest = {};
   let livePoses = null;
+  let liveExternalObstacles = null;
   let pointCloud = null;
   let groundCloud = null;
   let simScene = null;
@@ -375,6 +376,10 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     return livePoses === null ? latest.vehicles?.[name]?.pose : livePoses[name];
   }
 
+  function externalObstaclePoints(name) {
+    return liveExternalObstacles?.[name] ?? latest.vehicles?.[name]?.external_obstacles;
+  }
+
   function paintVehicle(name, flags) {
     const pose = flags.showVehicle === false ? null : vehiclePose(name);
     marker(robots, name, () => vehicleModel(pose, colors[name], name), pose, 0);
@@ -388,7 +393,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       line(name + "/path", data.path || [], color, 1, flags.showPaths !== false);
       line(name + "/trajectory", data.trajectory || [], color, 0.8, flags.showTrajectory !== false);
       line(name + "/probe", data.probe || [], 0x22c55e, 0.72, flags.showTrajectory !== false);
-      updateExternalObstacles(name, data.external_obstacles);
+      updateExternalObstacles(name, externalObstaclePoints(name));
     }
     const submitted = (latest.mission?.tasks || []).map((item) => ({ ...item, _draft: false }));
     const draftItems = drafts.map((item) => ({ ...item, status: 0, target_pose: item, _draft: true }));
@@ -984,12 +989,25 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         paint(flags);
       }
     },
-    updatePoses(poses, flags) {
-      if (livePoses === poses) return;
-      livePoses = poses;
+    get showExternalObstacles() { return showExternalObstacles; },
+    updateMotion(snapshot, flags) {
+      if (snapshot === null && livePoses === null) return;
+      livePoses = snapshot?.poses ?? snapshot;
+      liveExternalObstacles = null;
+      if (snapshot?.obstacle_ranges) {
+        liveExternalObstacles = {};
+        for (const [name, { start, count }] of Object.entries(snapshot.obstacle_ranges)) {
+          const points = [];
+          for (let i = start * 3; i < (start + count) * 3; i += 3) {
+            points.push([snapshot.points[i], snapshot.points[i + 1], snapshot.points[i + 2]]);
+          }
+          liveExternalObstacles[name] = points;
+        }
+      }
       if (!root.visible) return;
       for (const name of Object.keys(names)) {
         paintVehicle(name, flags);
+        updateExternalObstacles(name, externalObstaclePoints(name));
         const poseEl = panel.querySelector(`[data-mini-details="${name}"] [data-mini-pose]`);
         if (poseEl) {
           const text = formatPoseCompact(vehiclePose(name));

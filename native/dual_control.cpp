@@ -32,6 +32,7 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 
+#include "cloud_response.hpp"
 #include "robot_control.hpp"
 #include "wall_clock.hpp"
 
@@ -43,6 +44,7 @@ using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr auto time_mode_service_timeout = 500ms;
+constexpr auto external_obstacle_timeout = 1s;
 using dddmr_coop_msgs::msg::MissionState;
 using dddmr_coop_msgs::msg::MissionTask;
 using dddmr_coop_msgs::msg::MotionState;
@@ -462,6 +464,40 @@ public:
     return {nullptr, false};
   }
 
+  HttpResponse pose_response(bool include_external_obstacles) const
+  {
+    json poses = json::object();
+    json ranges = json::object();
+    std::vector<float> points;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto now = Clock::now();
+      for (const auto & vehicle : vehicles_) {
+        poses[vehicle.name] = vehicle_pose(vehicle, find_summary(vehicle.name)).first;
+        if (!include_external_obstacles) {
+          continue;
+        }
+        const auto start = points.size() / 3;
+        if (now - vehicle.external_obstacles_received <= external_obstacle_timeout) {
+          for (const auto & point : vehicle.external_obstacles) {
+            for (const auto & coordinate : point) {
+              points.push_back(coordinate.get<float>());
+            }
+          }
+        }
+        ranges[vehicle.name] = {{"start", start}, {"count", points.size() / 3 - start}};
+      }
+    }
+    if (!include_external_obstacles) {
+      return HttpResponse::json(std::move(poses));
+    }
+    const json metadata = {{"format", "points"}, {"count", points.size() / 3},
+      {"poses", std::move(poses)}, {"obstacle_ranges", std::move(ranges)}};
+    return HttpResponse::bytes(
+      std::make_shared<const std::string>(cloud_response(metadata, points, nullptr)),
+      "application/octet-stream");
+  }
+
   json state(const std::string & focus, const std::optional<std::string> & selected_map) const
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -505,7 +541,7 @@ public:
           {"force_stop", vehicle.safety.force_stop},
           {"active", true}};
       }
-      if (now - vehicle.external_obstacles_received <= 1s) {
+      if (now - vehicle.external_obstacles_received <= external_obstacle_timeout) {
         data["external_obstacles"] = vehicle.external_obstacles;
       }
       if (now - vehicle.process_received <= 3s) {
@@ -986,14 +1022,7 @@ public:
       return map_request(map);
     }
     if (path == "/api/coop/poses" && request.method == "GET") {
-      json poses = json::object();
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        for (const auto & vehicle : vehicles_) {
-          poses[vehicle.name] = vehicle_pose(vehicle, find_summary(vehicle.name)).first;
-        }
-      }
-      return HttpResponse::json(std::move(poses));
+      return pose_response(query(request, "external_obstacles") == "1");
     }
     if (request.method == "GET" && path == "/api/pose") {
       return HttpResponse::json(state(query(request, "robot"), map.name));

@@ -1997,8 +1997,11 @@ async function pollDualVehiclePoses() {
 
   dualPosePollInFlight = true;
   try {
-    const poses = await getJson("/api/coop/poses").catch(() => null);
-    if (isVisible()) dualView.updatePoses(poses, state);
+    const request = dualView.showExternalObstacles
+      ? getCloudLayer("/api/coop/poses?external_obstacles=1")
+      : getJson("/api/coop/poses");
+    const snapshot = await request.catch(() => null);
+    if (isVisible()) dualView.updateMotion(snapshot, state);
   } finally {
     dualPosePollInFlight = false;
   }
