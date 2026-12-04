@@ -51,6 +51,7 @@ web_control:
     cloud_subscription_idle_sec: 5.0      # Release idle cloud subscriptions, keeping decoded caches (s); 0 keeps them until exit
     stale_timeout_sec: 2.0                # Source stale timeout seconds
 
+    map_root: "~/map"
     localization_launch_package: "localizer"
     localization_launch_file: "hesai_localization.launch.py"
     localization_launch_args: "robot:=diff_drive"

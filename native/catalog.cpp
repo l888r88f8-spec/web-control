@@ -163,6 +163,18 @@ fs::path runtime_home()
   throw std::runtime_error("home directory is required");
 }
 
+fs::path map_root_directory(const fs::path & configured, const fs::path & home)
+{
+  if (configured.empty()) {
+    return home / "map";
+  }
+  const auto value = configured.string();
+  if (value == "~" || value.compare(0, 2, "~/") == 0) {
+    return fs::path(home.string() + value.substr(1));
+  }
+  return configured;
+}
+
 bool within(const fs::path & path, const fs::path & root)
 {
   const auto [root_end, path_end] = std::mismatch(root.begin(), root.end(), path.begin(), path.end());
@@ -884,7 +896,7 @@ public:
   explicit Implementation(CatalogConfig config)
   : config_(std::move(config)),
     home_(resolve(config_.home.empty() ? runtime_home() : config_.home)),
-    maps_root_(resolve(config_.map_root.empty() ? home_ / "map" : config_.map_root)),
+    maps_root_(resolve(map_root_directory(config_.map_root, home_))),
     recording_root_(resolve(root_argument(config_.recording_root))),
     selection_path_(config_.selection_path.empty() ?
       home_ / ".config/web_control/selected_map.json" : config_.selection_path),
