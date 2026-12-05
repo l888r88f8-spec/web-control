@@ -19,14 +19,6 @@ def generate_launch_description():
 
     return LaunchDescription(
         [
-            # Kept for backward compatibility with existing launch invocations;
-            # single and dual modes are now unified on the distributed fleet base.
-            DeclareLaunchArgument(
-                "mode",
-                default_value="unified",
-                choices=["unified", "dual", "single"],
-                description="Deprecated; web_control now always runs in unified distributed fleet mode.",
-            ),
             DeclareLaunchArgument(
                 "use_sim_time",
                 default_value=EnvironmentVariable("USE_SIM_TIME", default_value="false"),
