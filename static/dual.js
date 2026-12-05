@@ -12,7 +12,10 @@ const missionStates = ["待开始", "执行中", "已暂停", "已完成", "已�
 const missionTone = ["idle", "running", "paused", "done", "canceled", "failed"];
 const roles = ["空闲", "执行中", "助导", "被助导", "已锁定"];
 const health = ["正常", "降级", "雷达故障", "相机故障", "失联"];
-const targets = { localization: "定位", navigation: "导航", chassis: "底盘", imu: "IMU", lidar: "雷达" };
+const targets = {
+  localization: "定位", navigation: "导航", mapping: "建图", exploration: "探索",
+  chassis: "底盘", imu: "IMU", lidar: "雷达",
+};
 const CORE_TARGETS = ["localization", "navigation"];
 const HW_TARGETS = ["chassis", "imu", "lidar"];
 const TEMPLATE_STORAGE_KEY = "web_control.dual.route_templates.v1";
@@ -491,8 +494,13 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
 
   async function both(action) {
     const order = action === "start" ? ["localization", "navigation"] : ["navigation", "localization"];
+    const onlineRobots = Object.entries(names).filter(([robot]) =>
+      Boolean(latest?.vehicles?.[robot]?.agent_online));
+    if (!onlineRobots.length) {
+      throw new Error("当前没有在线车端代理");
+    }
     const failures = [];
-    for (const [robot, caption] of Object.entries(names)) {
+    for (const [robot, caption] of onlineRobots) {
       for (const target of order) {
         try {
           await process(robot, target, action);
@@ -503,7 +511,8 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       }
     }
     if (failures.length) throw new Error(failures.join(" · "));
-    return { message: action === "start" ? "双车定位与导航已启动" : "双车定位与导航已停止" };
+    const label = onlineRobots.length > 1 ? "在线双车" : onlineRobots[0][1];
+    return { message: action === "start" ? `${label}定位与导航已启动` : `${label}定位与导航已停止` };
   }
 
   function renderLogText() {

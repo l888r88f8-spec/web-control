@@ -461,11 +461,53 @@ function jsonRequestHeaders() {
   return headers;
 }
 
+function activeMappingRobot() {
+  const select = document.getElementById("mappingRobotSelect");
+  const val = select?.value;
+  return val === "ackermann" ? "ackermann" : "diff_drive";
+}
+
+function syncUnifiedMappingTargets(data) {
+  if (!data || state.vehicle?.active !== "dual") return;
+  state.coopVehicles = data.vehicles || {};
+  const select = document.getElementById("mappingRobotSelect");
+  const badge = document.getElementById("mappingRobotStatus");
+  const activeMapper = data.active_mapping_robot || "";
+  if (select) {
+    if (activeMapper === "diff_drive" || activeMapper === "ackermann") {
+      select.value = activeMapper;
+      select.disabled = true;
+      select.title = "停止建图与探索后可切换建图车辆";
+    } else {
+      select.disabled = false;
+      select.title = "选择执行建图与自主探索的车端板子";
+    }
+  }
+  const robot = activeMappingRobot();
+  const info = state.coopVehicles[robot];
+  const online = Boolean(info?.agent_online);
+  if (badge) {
+    badge.textContent = online ? (activeMapper === robot ? "建图中" : "在线") : "离线";
+    badge.className = `coop-badge ${online ? "is-good" : ""}`;
+  }
+  const procMap = (info?.processes && typeof info.processes === "object") ? info.processes : {};
+  for (const target of ["mapping", "exploration", "chassis", "imu", "lidar"]) {
+    const item = Array.isArray(procMap)
+      ? procMap.find((p) => p.target === target)
+      : procMap[target];
+    setManagedProcessRunning(target, Boolean(item?.running));
+    updateManagedProcessButton(target);
+  }
+}
+
 async function postJson(url, payload) {
   if (state.vehicle?.active === "dual" && !payload?.robot &&
     ["/api/teleop", "/api/initialpose", "/api/goal", "/api/navigation/pause",
       "/api/navigation/resume", "/api/navigation/clear"].includes(url)) {
-    payload = { ...payload, robot: dualView.focus };
+    const robot = (url === "/api/teleop" && state.view === "mapping")
+      ? activeMappingRobot()
+      : dualView.focus;
+    payload = { ...payload, robot };
   }
   const response = await fetchWithTimeout(url, {
     method: "POST",
@@ -3953,6 +3995,7 @@ function updateStatus(data) {
     singleSimSceneGroup.visible = false;
     const focus = dualView.focus;
     dualView.update(data, state.view === "3d", state);
+    syncUnifiedMappingTargets(data);
     updateNavigationControls(data.mission?.status === 1 || focus === "mission" ?
       null : data.vehicles?.[focus]?.navigation_control);
     updatePublishPoseButton();
@@ -5793,7 +5836,9 @@ async function stopStickAxis(role) {
 function sendTeleopKeepaliveStop() {
   const activeVehicle = typeof state !== "undefined" ? state.vehicle?.active : null;
   const session = typeof state !== "undefined" ? state.vehicle?.session : null;
-  const focus = typeof dualView !== "undefined" ? dualView.focus : null;
+  const focus = (typeof state !== "undefined" && state.view === "mapping")
+    ? activeMappingRobot()
+    : (typeof dualView !== "undefined" ? dualView.focus : null);
   if (activeVehicle === "dual" && focus !== "diff_drive" && focus !== "ackermann") {
     return;
   }
@@ -7035,6 +7080,13 @@ function setManagedActionStatus(message) {
 
 async function stopManagedTarget(target) {
   try {
+    if (state.vehicle?.active === "dual") {
+      const robot = activeMappingRobot();
+      const response = await postJson("/api/coop/process", { robot, target, action: "stop" });
+      setManagedActionStatus(`${robot} ${response.message || "已停止"}`);
+      pollState();
+      return true;
+    }
     const response = await postJson("/api/managed/stop", { target });
     setManagedActionStatus(`${response.message} @ ${new Date(response.stamp * 1000).toLocaleTimeString()}`);
     if (target === "all" || target === "localization") {
@@ -7054,6 +7106,13 @@ async function stopManagedTarget(target) {
 
 async function startManagedTarget(target) {
   try {
+    if (state.vehicle?.active === "dual") {
+      const robot = activeMappingRobot();
+      const response = await postJson("/api/coop/process", { robot, target, action: "start" });
+      setManagedActionStatus(`${robot} ${response.message || "已启动"}`);
+      pollState();
+      return true;
+    }
     const response = await postJson("/api/managed/start", { target });
     setManagedActionStatus(`${response.message} @ ${new Date(response.stamp * 1000).toLocaleTimeString()}`);
     await pollLogs();
@@ -7174,6 +7233,9 @@ function attachEvents() {
     }
   });
   window.addEventListener("resize", noteLayoutResize);
+  document.getElementById("mappingRobotSelect")?.addEventListener("change", () => {
+    syncUnifiedMappingTargets({ vehicles: state.coopVehicles || {}, active_mapping_robot: "" });
+  });
   document.getElementById("vehicleSelect").addEventListener("change", (event) => {
     void selectVehicle(event.target.value);
   });

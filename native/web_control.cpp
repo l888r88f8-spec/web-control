@@ -101,12 +101,11 @@ rclcpp::NodeOptions vehicle_options(Vehicle vehicle)
     options.append_parameter_override("diagnostics_chassis_odom_topic", std::string("/ackermann/odom"));
   }
   if (vehicle == Vehicle::dual) {
+    // Keep mapping_* and exploration_* topics subscribed for the unified Mapping/Exploration tab;
+    // blank only legacy root-namespace single-vehicle localization/navigation topics.
     for (const auto * parameter : {"global_map_topic", "local_map_topic", "current_lidar_topic",
         "mapcloud_topic", "mapground_topic", "obstacle_topic", "grid_terrain_topic",
-        "gpu_ground_topic", "mapping_global_map_topic", "mapping_ground_topic",
-        "exploration_frontier_topic", "exploration_terrain_topic",
-        "exploration_obstacle_topic", "exploration_gpu_ground_topic",
-        "odom_topic", "mapping_odom_topic", "mapping_path_topic", "path_topics",
+        "gpu_ground_topic", "odom_topic", "path_topics",
         "trajectory_topic", "probe_trajectory_topic"})
     {
       options.append_parameter_override(parameter, std::string{});
@@ -396,6 +395,9 @@ public:
         return CatalogConfig::TopicGraph(topics.begin(), topics.end());
       };
     catalog_config.managed_running = [this](const auto & target) {
+        if (dual_) {
+          return dual_->target_running(target);
+        }
         return processes_ && processes_->running(target);
       };
     catalog_config.map_selected = [this](const MapSelection & selection, bool has_name) {
@@ -538,6 +540,11 @@ private:
 
   json vehicle_status()
   {
+    if (dual_) {
+      return {{"active", "dual"}, {"unified", true}, {"session", vehicle_session_},
+        {"available", false}, {"blocked_reason", ""},
+        {"unavailable_targets", json::array()}};
+    }
     const auto blocked = vehicle_switch_block();
     json unavailable = json::array();
     for (const auto * target : managed_targets) {
@@ -545,7 +552,7 @@ private:
         unavailable.push_back(target);
       }
     }
-    return {{"active", vehicle_name(vehicle_)}, {"session", vehicle_session_},
+    return {{"active", vehicle_name(vehicle_)}, {"unified", false}, {"session", vehicle_session_},
       {"available", blocked.empty()}, {"blocked_reason", blocked},
       {"unavailable_targets", std::move(unavailable)}};
   }
@@ -553,6 +560,12 @@ private:
   HttpResponse select_vehicle(const json & payload)
   {
     const auto requested = payload.value("vehicle", std::string{});
+    if (dual_) {
+      if (requested == "dual" || requested == "unified") {
+        return HttpResponse::json(vehicle_status());
+      }
+      return problem(409, "已统一为分布式车队模式，请在页面内直接选择目标车辆");
+    }
     if (requested != "diff_drive" && requested != "ackermann" && requested != "dual") {
       return problem(400, "请选择双轮差速车、阿克曼车或双车协同");
     }
@@ -696,12 +709,12 @@ private:
         return problem(409, "车辆已切换，请刷新页面");
       }
       if (request.path == "/api/managed/start" || request.path == "/api/managed/stop") {
-        return problem(409, "双车模式请使用车辆进程代理");
+        return problem(409, "统一车队模式请通过车端进程代理 (/api/coop/process) 启停");
       }
       if (request.method == "POST" && request.path == "/api/maps/select" &&
         (dual_->map_in_use() || dual_->busy()))
       {
-        return problem(409, "请先停止双车定位与导航，再更换地图");
+        return problem(409, "请先停止车辆定位、导航、建图与探索，再更换地图");
       }
       if (auto response = dual_->route(request, catalog_->selection())) {
         return std::move(*response);
@@ -739,7 +752,11 @@ private:
         response["save_map"] = catalog_->save_map_status();
         response["save_map"]["supports_tiled_map"] = mapping_supports_tiled_map_;
         response["recording"] = catalog_->recording_status();
-        response["exploration"]["running"] = processes_ && processes_->running("exploration");
+        response["mapping_running"] = dual_ ? dual_->target_running("mapping") :
+          (processes_ && processes_->running("mapping"));
+        response["active_mapping_robot"] = dual_ ? dual_->active_mapping_robot() : vehicle_name(vehicle_);
+        response["exploration"]["running"] = dual_ ? dual_->target_running("exploration") :
+          (processes_ && processes_->running("exploration"));
         return HttpResponse::json(std::move(response));
       }
       if (path == "/api/tf") {
@@ -988,10 +1005,12 @@ int main(int argc, char ** argv) try
   }
 
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
-  auto vehicle = web_control::Vehicle::differential;
+  // Unified distributed fleet mode: all vehicle processes run on each board's
+  // process_agent and all motion commands arbitrate through motion_guard.
+  auto vehicle = web_control::Vehicle::dual;
   const auto app_args = rclcpp::remove_ros_arguments(argc, argv);
-  if (std::find(app_args.begin(), app_args.end(), "--dual") != app_args.end()) {
-    vehicle = web_control::Vehicle::dual;
+  if (std::find(app_args.begin(), app_args.end(), "--legacy-single") != app_args.end()) {
+    vehicle = web_control::Vehicle::differential;
   }
   bool failed = false;
   bool switched = false;

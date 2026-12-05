@@ -22,6 +22,8 @@ public:
   void clear_tracks();
   bool busy() const;
   bool map_in_use() const;
+  bool target_running(const std::string & target) const;
+  std::string active_mapping_robot() const;
   nlohmann::json state(
     const std::string & focus, const std::optional<std::string> & selected_map = std::nullopt) const;
   std::optional<HttpResponse> route(

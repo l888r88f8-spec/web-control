@@ -1775,6 +1775,11 @@ button.stop-log:disabled:hover,
   line-height: 1.45;
 }
 
+.mapping-robot-bar select {
+  flex: 1;
+  min-width: 0;
+}
+
 .coop-single-nav {
   display: grid;
   gap: 7px;

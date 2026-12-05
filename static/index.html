@@ -267,12 +267,10 @@
         </header>
 
         <div class="pinned-top-bar">
-          <div class="pinned-row">
+          <div class="pinned-row" id="vehicleSelectRow" hidden>
             <label for="vehicleSelect">车型</label>
             <select id="vehicleSelect" disabled aria-describedby="vehicleStatus">
-              <option value="diff_drive">双轮差速车</option>
-              <option value="ackermann">阿克曼车</option>
-              <option value="dual">双车协同</option>
+              <option value="dual">车队模式</option>
             </select>
           </div>
           <div class="pinned-row pinned-map-row">
@@ -397,8 +395,8 @@
             <div id="coopTimeModeStatus" class="coop-time-mode-status" role="status" hidden></div>
             <div id="coopMapMismatchBanner" class="coop-warn-banner" role="status" hidden></div>
             <div class="coop-actions coop-boot-bar">
-              <button id="coopStartBoth" class="coop-btn is-good" type="button">一键启双车</button>
-              <button id="coopStopBoth" class="coop-btn is-bad" type="button">一键停双车</button>
+              <button id="coopStartBoth" class="coop-btn is-good" type="button">一键启在线车</button>
+              <button id="coopStopBoth" class="coop-btn is-bad" type="button">一键停在线车</button>
             </div>
             <div id="coopVehicles" class="coop-vehicles"></div>
           </div>
@@ -595,7 +593,14 @@
         </div>
 
         <div id="mappingSidebar" class="panel-view mapping-workbench" data-panel="mapping">
-          <div class="dual-context-notice" role="note">建图、探索和录制使用本机的单车配置。</div>
+          <div class="dual-context-notice mapping-robot-bar" role="region" aria-label="建图目标车辆">
+            <label for="mappingRobotSelect">建图车辆</label>
+            <select id="mappingRobotSelect" aria-label="建图目标车辆">
+              <option value="diff_drive">差速车</option>
+              <option value="ackermann">阿克曼车</option>
+            </select>
+            <span id="mappingRobotStatus" class="coop-badge">离线</span>
+          </div>
           <section class="startup-card">
             <h2>建图操作</h2>
             <div class="mapping-hardware">
