@@ -883,9 +883,10 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
 
       const agentOnline = Boolean(value.agent_online);
       let anyHwConfigured = false;
-      for (const target of Object.keys(targets)) {
+      for (const target of [...CORE_TARGETS, ...HW_TARGETS]) {
         const status = value.processes?.[target];
         const rowRef = refs.procRows[target];
+        if (!rowRef) continue;
         const hiddenDriver = HW_TARGETS.includes(target) && (!status || status.detail === "driver not configured");
         rowRef.row.hidden = hiddenDriver;
         if (HW_TARGETS.includes(target) && !hiddenDriver) anyHwConfigured = true;
