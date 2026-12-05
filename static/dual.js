@@ -693,8 +693,13 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       if (statusEl) {
         const task = v.active_task_id ? `执行 M${v.active_task_id}` : (v.role && roles[v.role]) || "待命";
         const lockStatus = safety?.force_stop ? "急停锁定" : locked && "已锁定";
-        const alerts = [!v.online && "离线", lockStatus, v.online && v.health && health[v.health],
-          v.online && conf !== null && conf < 0.7 && "定位置信度低", v.online && skew > 0.15 && "时钟偏差"];
+        const alerts = [
+          !v.online && (v.agent_online ? "未定位" : "离线"),
+          lockStatus,
+          v.online && v.health && health[v.health],
+          v.online && conf !== null && conf < 0.7 && "定位置信度低",
+          v.online && skew > 0.15 && "时钟偏差",
+        ];
         statusEl.textContent = alerts.filter(Boolean).join(" · ") || task;
       }
       if (poseEl) poseEl.textContent = formatPoseCompact(vehiclePose(name));
@@ -820,7 +825,10 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       const value = data.vehicles?.[name] || {};
       const refs = ensureVehicleCard(name, caption);
       refs.card.classList.toggle("is-online", Boolean(value.online));
-      refs.statusBadge.textContent = [value.online ? "在线" : "离线", value.agent_online ? "代理就绪" : "代理离线"].join(" · ");
+      refs.statusBadge.textContent = [
+        value.online ? "已定位" : (value.agent_online ? "未定位" : "离线"),
+        value.agent_online ? "代理就绪" : "代理离线",
+      ].join(" · ");
       const reason = value.health_reason || value.localization_status || "";
       if (reason) {
         refs.locLine.textContent = reason;
