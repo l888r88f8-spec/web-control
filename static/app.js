@@ -1211,6 +1211,24 @@ function invalidateNavigationMapCaches() {
   refreshController.invalidateNavigationLayers();
 }
 
+function clearMappingSceneState() {
+  Object.keys(MAPPING_LAYERS).forEach((name) => {
+    MAPPING_LAYERS[name].points3d = [];
+    if (Array.isArray(MAPPING_LAYERS[name].colors)) MAPPING_LAYERS[name].colors = [];
+    MAPPING_LAYERS[name].lastFetch3d = 0;
+    updateMappingLayerObject(name);
+  });
+  refreshController.invalidateMappingState();
+  state.mappingPath = [];
+  state.mappingExtraPaths = {};
+  state.mappingOdom = null;
+  updateMappingPath();
+  updateMappingExplorationPaths();
+  updateMappingPose(null);
+  clearGroup(mappingVehicleGroup);
+  ensureMapRenderLoop();
+}
+
 function clearMapSceneState() {
   if (state.mapSceneCleared) return;
   Object.keys(LAYERS).forEach((name) => {
@@ -1440,8 +1458,8 @@ function makeDiffDriveVehicleMarker(pose, color = 0x32d74b) {
     new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55 }),
   );
 
-  // DT01 Pro rounded differential AMR silhouette: skirt, main shell, glowing belt, top cover.
-  addPart(ownGeo(makeExtrudedShellGeometry(0.73, 0.454, 0.04, 0.14, 0.004)), skirtMaterial, 0, 0.055, 0);
+  // DT01 Pro rounded differential AMR silhouette: skirt (45mm ground clearance), main shell, glowing belt, top cover.
+  addPart(ownGeo(makeExtrudedShellGeometry(0.73, 0.454, 0.04, 0.14, 0.004)), skirtMaterial, 0, 0.045, 0);
   addPart(ownGeo(makeExtrudedShellGeometry(0.72, 0.442, 0.13, 0.135, 0.008)), shellMaterial, 0, 0.095, 0);
   addPart(ownGeo(makeExtrudedShellGeometry(0.728, 0.45, 0.036, 0.138, 0.002)), beltMaterial, 0, 0.225, 0);
   addPart(ownGeo(makeExtrudedShellGeometry(0.70, 0.43, 0.055, 0.128, 0.008)), topCoverMaterial, 0, 0.261, 0);
@@ -1672,7 +1690,9 @@ function updateVehicleMarker() {
 
 function updateMappingVehicleMarker() {
   const pose = state.showMappingVehicle ? state.mappingOdom?.vehicle_pose : null;
-  const vehicleType = activeSingleVehicleType();
+  const vehicleType = state.vehicle?.active === "dual"
+    ? activeMappingRobot()
+    : activeSingleVehicleType();
   if (mappingVehicleGroup.userData.activeVehicleType !== vehicleType) {
     clearGroup(mappingVehicleGroup);
     mappingVehicleGroup.userData.activeVehicleType = vehicleType;
@@ -3464,6 +3484,35 @@ function createRefreshController({
     }
   }
 
+  function invalidateMappingState() {
+    for (const name of Object.keys(mappingLayers || {})) {
+      const layer = mappingLayers[name];
+      if (layer) {
+        layer.points3d = [];
+        if (Array.isArray(layer.colors)) layer.colors = [];
+        layer.lastFetch3d = 0;
+      }
+      const task = cloudTasks.get(cloudKey("mapping", name));
+      if (task) {
+        task.generation += 1;
+        task.latestVersion = -1;
+        task.appliedVersion = -1;
+        task.requestedVersion = -1;
+        task.serverGeneration = null;
+        task.latestCleared = false;
+        task.retryAt = 0;
+      }
+    }
+    resetPathTaskLifecycle(mappingPathTask);
+    clearMappingPath();
+    invalidateMappingExtraPaths();
+    poseApplied.mapping = -1;
+    poseGeneration.mapping = null;
+    poseCleared.mapping = false;
+    poseSignature.mapping = null;
+    clearPose("mapping");
+  }
+
   return {
     tick,
     noteCloudMetadata,
@@ -3473,6 +3522,7 @@ function createRefreshController({
     invalidateNavigationLayers,
     invalidatePaths,
     invalidateMappingExtraPaths,
+    invalidateMappingState,
   };
 }
 
@@ -3748,10 +3798,10 @@ const refreshController = createRefreshController({
 });
 
 function desiredCloudStream() {
-  if (state.vehicle?.active === "dual") return null;
   // Checked layers stay live even while the tab is hidden; the backend keeps
   // their subscriptions and caches so returning does not reload anything.
   if (state.view === "3d") {
+    if (state.vehicle?.active === "dual") return null;
     const layers = Object.keys(LAYERS).filter((name) => LAYERS[name].enabled);
     const topics = Array.isArray(state.pathTopics) ? state.pathTopics : [];
     // Like a layer checkbox, disabling the predicted trajectory removes it
@@ -5088,11 +5138,13 @@ function updateTerminalLog(target, summary) {
     setState("error", "pill error");
     return;
   }
-  setManagedProcessRunning(target, Boolean(summary.running));
-  if (target === "localization" || target === "navigation") {
-    updateMapSelectionLock();
+  if (state.vehicle?.active !== "dual") {
+    setManagedProcessRunning(target, Boolean(summary.running));
+    if (target === "localization" || target === "navigation") {
+      updateMapSelectionLock();
+    }
+    updateManagedProcessButton(target);
   }
-  updateManagedProcessButton(target);
   const lines = Array.isArray(summary.lines) ? summary.lines : [];
   const seq = typeof summary.seq === "number" ? summary.seq : undefined;
   const previousSeq = lastLogSeq[target];
@@ -5280,9 +5332,11 @@ function updateTerminalLog(target, summary) {
       buffer.pending = false;
     }
   }
-  if (!summary.enabled) {
+  const isDual = state.vehicle?.active === "dual";
+  const running = isDual ? managedProcessRunning(target) : Boolean(summary.running);
+  if (!isDual && !summary.enabled) {
     setState("disabled", "pill waiting");
-  } else if (summary.running) {
+  } else if (running) {
     setState("running", "pill active");
   } else if (summary.returncode === 0) {
     setState("exited", "pill loaded");
@@ -7084,6 +7138,9 @@ async function stopManagedTarget(target) {
       const robot = activeMappingRobot();
       const response = await postJson("/api/coop/process", { robot, target, action: "stop" });
       setManagedActionStatus(`${robot} ${response.message || "已停止"}`);
+      if (target === "mapping") {
+        clearMappingSceneState();
+      }
       pollState();
       return true;
     }
@@ -7094,6 +7151,8 @@ async function stopManagedTarget(target) {
     } else if (target === "navigation") {
       clearNavigationSceneState();
       clearNavigationLayers();
+    } else if (target === "mapping") {
+      clearMappingSceneState();
     }
     pollState();
     await pollLogs();
@@ -7108,10 +7167,16 @@ async function startManagedTarget(target) {
   try {
     if (state.vehicle?.active === "dual") {
       const robot = activeMappingRobot();
+      if (target === "mapping") {
+        clearMappingSceneState();
+      }
       const response = await postJson("/api/coop/process", { robot, target, action: "start" });
       setManagedActionStatus(`${robot} ${response.message || "已启动"}`);
       pollState();
       return true;
+    }
+    if (target === "mapping") {
+      clearMappingSceneState();
     }
     const response = await postJson("/api/managed/start", { target });
     setManagedActionStatus(`${response.message} @ ${new Date(response.stamp * 1000).toLocaleTimeString()}`);
@@ -7234,6 +7299,7 @@ function attachEvents() {
   });
   window.addEventListener("resize", noteLayoutResize);
   document.getElementById("mappingRobotSelect")?.addEventListener("change", () => {
+    clearMappingSceneState();
     syncUnifiedMappingTargets({ vehicles: state.coopVehicles || {}, active_mapping_robot: "" });
   });
   document.getElementById("vehicleSelect").addEventListener("change", (event) => {

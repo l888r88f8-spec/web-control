@@ -323,13 +323,44 @@ void Scene::add_pose(const std::string & layer, const std::string & topic)
       frame->pose = {{"x", pose.position.x}, {"y", pose.position.y}, {"z", pose.position.z},
         {"qx", q.x}, {"qy", q.y}, {"qz", q.z}, {"qw", q.w}, {"yaw", yaw(q)}, {"frame_id", frame->frame_id}};
       frame->pose["vehicle_pose"] = nullptr;
-      const auto & vehicle_frame = key.second == "mapping" ? mapping_base_frame_ : base_frame_;
+      std::string vehicle_frame;
+      if (key.second == "mapping") {
+        std::function<std::string()> provider;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          vehicle_frame = mapping_base_frame_;
+          provider = active_mapping_robot_provider_;
+        }
+        if (provider) {
+          const auto active_robot = provider();
+          if (!active_robot.empty()) {
+            vehicle_frame = active_robot + "/mapping_base_link";
+          }
+        }
+      } else {
+        vehicle_frame = base_frame_;
+      }
+      const double msg_stamp =
+        static_cast<double>(message->header.stamp.sec) +
+        static_cast<double>(message->header.stamp.nanosec) * 1e-9;
       if (const auto base = tf_.lookup_transform(map_frame_, vehicle_frame)) {
-        const auto & p = base->transform.translation;
-        const auto & rotation = base->transform.rotation;
-        frame->pose["vehicle_pose"] = {{"x", p.x}, {"y", p.y}, {"z", p.z},
-          {"qx", rotation.x}, {"qy", rotation.y}, {"qz", rotation.z}, {"qw", rotation.w},
-          {"yaw", yaw(rotation)}};
+        const double tf_stamp =
+          static_cast<double>(base->header.stamp.sec) +
+          static_cast<double>(base->header.stamp.nanosec) * 1e-9;
+        const bool fresh =
+          (msg_stamp <= 0.0 || tf_stamp <= 0.0 || std::abs(tf_stamp - msg_stamp) <= 2.0);
+        if (fresh) {
+          const auto & p = base->transform.translation;
+          const auto & rotation = base->transform.rotation;
+          frame->pose["vehicle_pose"] = {{"x", p.x}, {"y", p.y}, {"z", p.z},
+            {"qx", rotation.x}, {"qy", rotation.y}, {"qz", rotation.z}, {"qw", rotation.w},
+            {"yaw", yaw(rotation)}};
+        }
+      }
+      if (key.second == "mapping" && frame->pose["vehicle_pose"].is_null()) {
+        frame->pose["vehicle_pose"] = {{"x", pose.position.x}, {"y", pose.position.y},
+          {"z", pose.position.z}, {"qx", q.x}, {"qy", q.y}, {"qz", q.z}, {"qw", q.w},
+          {"yaw", yaw(q)}};
       }
       publish(key, version, std::move(frame));
     });
@@ -536,6 +567,21 @@ void Scene::publish(const Key & key, std::size_t generation, std::shared_ptr<con
     ++resource.version;
   }
   notify_watchers({key});
+}
+
+void Scene::set_mapping_base_frame(const std::string & frame)
+{
+  if (frame.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  mapping_base_frame_ = frame;
+}
+
+void Scene::set_active_mapping_robot_provider(std::function<std::string()> provider)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  active_mapping_robot_provider_ = std::move(provider);
 }
 
 void Scene::clear(const std::string & target)

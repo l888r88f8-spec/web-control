@@ -302,16 +302,16 @@ public:
     options.append_parameter_override("cancel_goal_service", prefix + "/p2p_move_base/_action/cancel_goal");
     options.append_parameter_override("action_status_topic", prefix + "/p2p_move_base/_action/status");
     options.append_parameter_override("teleop_cmd_vel_topic", prefix + "/coop/cmd_vel_manual");
-    for (const char * name : {"teleop_max_linear_speed", "teleop_wheelbase",
-      "teleop_max_steer_angle", "teleop_steering_exponent", "teleop_deadzone",
-      "teleop_publish_rate", "teleop_command_timeout"})
+    for (const char * name : {"teleop_max_linear_speed", "teleop_max_angular_speed",
+      "teleop_wheelbase", "teleop_max_steer_angle", "teleop_steering_exponent",
+      "teleop_deadzone", "teleop_publish_rate", "teleop_command_timeout"})
     {
       if (node_.has_parameter(name)) {
         options.append_parameter_override(name, node_.get_parameter(name).as_double());
       }
     }
     vehicle.node = std::make_shared<rclcpp::Node>("web_control_" + vehicle.name, "/", options);
-    vehicle.robot = std::make_unique<RobotControl>(*vehicle.node);
+    vehicle.robot = std::make_unique<RobotControl>(*vehicle.node, vehicle.name == "ackermann");
     vehicle.agent = node_.create_client<ProcessControl>(prefix + "/process_agent/control");
     vehicle.logs = node_.create_client<GetProcessLogs>(prefix + "/process_agent/get_logs");
     vehicle.authorize = node_.create_client<SetBool>(prefix + "/coop/manual_navigation");

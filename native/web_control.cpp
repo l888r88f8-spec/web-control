@@ -429,6 +429,7 @@ public:
     catalog_ = std::make_unique<Catalog>(std::move(catalog_config));
     if (vehicle_ == Vehicle::dual) {
       dual_ = std::make_unique<DualControl>(*this, tf_);
+      scene_.set_active_mapping_robot_provider([this]() {return dual_->active_mapping_robot();});
     }
     diagnostics_ = std::make_unique<Diagnostics>(*this, managed_config.log_directory,
         catalog_->topic_logging_enabled());
@@ -717,6 +718,23 @@ private:
         return problem(409, "请先停止车辆定位、导航、建图与探索，再更换地图");
       }
       if (auto response = dual_->route(request, catalog_->selection())) {
+        if (request.method == "POST" && request.path == "/api/coop/process" &&
+          response->status == 200 && request.body.is_object())
+        {
+          const auto robot = request.body.value("robot", std::string{});
+          const auto target = request.body.value("target", std::string{});
+          const auto action = request.body.value("action", std::string{});
+          if (target == "mapping") {
+            if ((action == "start" || action == "restart") && !robot.empty()) {
+              scene_.set_mapping_base_frame(robot + "/mapping_base_link");
+            }
+            if (action == "start" || action == "restart" || action == "stop") {
+              scene_.clear("mapping");
+            }
+          } else if (target == "exploration" && (action == "stop" || action == "restart")) {
+            scene_.clear("exploration");
+          }
+        }
         return std::move(*response);
       }
     }

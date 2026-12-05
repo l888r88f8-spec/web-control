@@ -272,9 +272,11 @@ void write_record(const fs::path & path, const Record & record)
 class Teleop
 {
 public:
-  explicit Teleop(rclcpp::Node & node)
+  explicit Teleop(rclcpp::Node & node, bool ackermann_profile = true)
   : logger_(node.get_logger()),
+    ackermann_profile_(ackermann_profile),
     max_speed_(parameter(node, "teleop_max_linear_speed", 1.5)),
+    max_angular_speed_(parameter(node, "teleop_max_angular_speed", 0.8)),
     wheelbase_(parameter(node, "teleop_wheelbase", 0.550)),
     max_steer_(parameter(node, "teleop_max_steer_angle", 0.3270520925102273)),
     exponent_(parameter(node, "teleop_steering_exponent", 0.5)),
@@ -283,8 +285,9 @@ public:
   {
     const auto rate = parameter(node, "teleop_publish_rate", 20.0);
     for (const auto & [name, value] : std::initializer_list<std::pair<const char *, double>>{
-        {"max_linear_speed", max_speed_}, {"wheelbase", wheelbase_},
-        {"max_steer_angle", max_steer_}, {"steering_exponent", exponent_},
+        {"max_linear_speed", max_speed_}, {"max_angular_speed", max_angular_speed_},
+        {"wheelbase", wheelbase_}, {"max_steer_angle", max_steer_},
+        {"steering_exponent", exponent_},
         {"command_timeout", timeout_.count()}, {"publish_rate", rate}})
     {
       if (!std::isfinite(value) || value <= 0.0) {
@@ -333,11 +336,20 @@ public:
     const auto seq = sequence->get<std::uint64_t>();
     const auto throttle = axis(throttle_raw, "throttle");
     const auto steering = axis(steering_raw, "steering");
-    const auto angle = std::copysign(std::pow(std::abs(steering), exponent_), steering) * max_steer_;
+    const auto shaped_steering =
+      std::copysign(std::pow(std::abs(steering), exponent_), steering);
     Twist twist;
     twist.linear.x = throttle * max_speed_;
-    twist.angular.z = twist.linear.x / wheelbase_ * std::tan(angle);
-    const bool active = twist.linear.x != 0.0;
+    double angle = 0.0;
+    bool active = false;
+    if (ackermann_profile_) {
+      angle = shaped_steering * max_steer_;
+      twist.angular.z = twist.linear.x / wheelbase_ * std::tan(angle);
+      active = twist.linear.x != 0.0;
+    } else {
+      twist.angular.z = shaped_steering * max_angular_speed_;
+      active = twist.linear.x != 0.0 || twist.angular.z != 0.0;
+    }
 
     // Serialize the output with every stop and sequence update. The timer
     // cannot select an old velocity then publish it after a newer stop.
@@ -445,7 +457,9 @@ private:
   }
 
   rclcpp::Logger logger_;
+  const bool ackermann_profile_;
   const double max_speed_;
+  const double max_angular_speed_;
   const double wheelbase_;
   const double max_steer_;
   const double exponent_;
@@ -472,7 +486,7 @@ public:
     record_path_(navigation_record_path(node, ackermann_profile)),
     stale_timeout_(parameter(node, "stale_timeout_sec", 2.0)),
     viewer_timeout_(parameter(node, "viewer_timeout_sec", 10.0)),
-    teleop_(node)
+    teleop_(node, ackermann_profile)
   {
     if (trim(map_frame_).empty()) {
       throw std::invalid_argument("map_frame must be a nonempty string");

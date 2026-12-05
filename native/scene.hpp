@@ -29,6 +29,8 @@ public:
   std::optional<HttpResponse> route(const HttpRequest & request);
   nlohmann::json state(bool mapping, const std::string & planner = "") const;
   void clear(const std::string & target);
+  void set_mapping_base_frame(const std::string & frame);
+  void set_active_mapping_robot_provider(std::function<std::string()> provider);
 
 private:
   using Key = std::pair<std::string, std::string>;
@@ -111,6 +113,7 @@ private:
   std::string map_frame_;
   std::string base_frame_;
   std::string mapping_base_frame_;
+  std::function<std::string()> active_mapping_robot_provider_;
   std::string trajectory_;
   std::string probe_trajectory_;
   double stale_timeout_;
