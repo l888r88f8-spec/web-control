@@ -263,7 +263,8 @@ const mappingVehicleGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
 const singleSimSceneGroup = new THREE.Group();
 const dualView = createDualView({
-  post: postJson, get: getJson, toThree: rosToThree, makeCloud: makePointCloud, marker: updateMarkerSlot,
+  post: postJson, get: getJson, getCloud: getCloudLayer, toThree: rosToThree,
+  makeCloud: makePointCloud, makeTerrain: makeTerrainMesh, marker: updateMarkerSlot,
   vehicleModel: makeVehicleMarker, render: ensureMapRenderLoop, stop: stopTeleop,
   onCamera: (next) => {
     if (!next) return;
@@ -1082,7 +1083,7 @@ function makeTerrainMesh(points, colors, color) {
     typeof colors[0] === "number";
   const colorLength = flatColors ? colors.length / 3 : colors ? colors.length : 0;
   const useVertexColors =
-    Array.isArray(colors) && vertexCount > 0 && colorLength === vertexCount;
+    (Array.isArray(colors) || ArrayBuffer.isView(colors)) && vertexCount > 0 && colorLength === vertexCount;
   if (useVertexColors) {
     let vertexColors;
     if (flatColors) {
@@ -1106,8 +1107,11 @@ function makeTerrainMesh(points, colors, color) {
       vertexColors: useVertexColors,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.82,
+      opacity: 0.72,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     }),
   );
 }

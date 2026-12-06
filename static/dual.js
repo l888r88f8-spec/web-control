@@ -273,7 +273,7 @@ function saveTemplates(list) {
   }
 }
 
-export function createDualView({ post, get, toThree, makeCloud, marker, vehicleModel, render, stop, onCamera }) {
+export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTerrain, marker, vehicleModel, render, stop, onCamera }) {
   const root = new THREE.Group();
   const robots = new THREE.Group();
   const tracks = new THREE.Group();
@@ -295,13 +295,18 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let liveProbes = null;
   let pointCloud = null;
   let groundCloud = null;
+  let gridTerrainMesh = null;
   let simScene = null;
   let showPriorMap = true;
+  let showGridTerrain = true;
   let showSimScene = true;
   let showExternalObstacles = true;
   let mapSource = "";
   let mapFailedFor = "";
   let mapPending = false;
+  let gridTerrainKey = "";
+  let gridTerrainFailedKey = "";
+  let gridTerrainPending = false;
   let simSceneSource = "";
   let simSceneFailedFor = "";
   let simScenePending = false;
@@ -358,13 +363,55 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     }
   }
 
+  function clearGridTerrain() {
+    if (gridTerrainMesh) {
+      root.remove(gridTerrainMesh);
+      disposeObjectTree(gridTerrainMesh);
+      gridTerrainMesh = null;
+    }
+  }
+
   function applyMapVisibility() {
     if (pointCloud) pointCloud.visible = showPriorMap;
     if (groundCloud) groundCloud.visible = showPriorMap;
   }
 
+  function applyGridTerrainVisibility() {
+    if (gridTerrainMesh) gridTerrainMesh.visible = showGridTerrain;
+  }
+
   function applySimSceneVisibility() {
     if (simScene) simScene.group.visible = showSimScene;
+  }
+
+  function refreshGridTerrain() {
+    if (typeof getCloud !== "function" || typeof makeTerrain !== "function") return;
+    const requestedMap = latest.coop_map || "";
+    const rev = Number(latest.grid_terrain_revision || 0);
+    const key = `${requestedMap}|${rev}`;
+    if (gridTerrainPending || gridTerrainKey === key || gridTerrainFailedKey === key) return;
+    if (!requestedMap && rev === 0) {
+      clearGridTerrain();
+      gridTerrainKey = "";
+      return;
+    }
+    gridTerrainPending = true;
+    getCloud("/api/coop/grid_terrain").then((data) => {
+      clearGridTerrain();
+      if (data?.points && data.points.length >= 9) {
+        gridTerrainMesh = makeTerrain(data.points, data.colors, 0x38bdf8);
+        gridTerrainMesh.position.y = 0.015;
+        gridTerrainMesh.visible = showGridTerrain;
+        root.add(gridTerrainMesh);
+      }
+      gridTerrainKey = key;
+      gridTerrainFailedKey = "";
+      render();
+    }).catch(() => {
+      gridTerrainFailedKey = key;
+    }).finally(() => {
+      gridTerrainPending = false;
+    });
   }
 
   function frameCloudObject(cloud) {
@@ -1186,6 +1233,7 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       if (visible) {
         refreshMap();
         refreshSimScene();
+        refreshGridTerrain();
         updatePanel(data);
         paint(flags);
       }
@@ -1372,6 +1420,12 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       document.getElementById("dualPriorMapLayer")?.addEventListener("change", (event) => {
         showPriorMap = event.target.checked;
         applyMapVisibility();
+        render();
+      });
+
+      document.getElementById("dualGridTerrainLayer")?.addEventListener("change", (event) => {
+        showGridTerrain = event.target.checked;
+        applyGridTerrainVisibility();
         render();
       });
 

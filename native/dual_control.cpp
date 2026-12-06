@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -33,9 +34,11 @@
 #include <sensor_msgs/msg/point_field.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_srvs/srv/set_bool.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include "cloud_response.hpp"
 #include "robot_control.hpp"
+#include "terrain.hpp"
 #include "wall_clock.hpp"
 
 namespace web_control
@@ -255,6 +258,8 @@ struct Vehicle
   LocalizationDiag localization_diag;
   bool time_synced = false;
   Track path, trajectory, probe;
+  std::shared_ptr<const std::string> grid_terrain_wcb1;
+  std::uint64_t grid_terrain_revision{0};
 };
 
 std::optional<std::int32_t> target_pid(const ProcessStatus & status, std::string_view target_name)
@@ -495,6 +500,31 @@ public:
       [this, &vehicle](const nav_msgs::msg::Path & msg) {
         save_track(vehicle.path, msg.header.frame_id, msg.poses,
           [](const auto & item) -> const auto & {return item.pose;});
+      }));
+    subscriptions.push_back(node_.create_subscription<visualization_msgs::msg::MarkerArray>(
+      prefix + "/grid_global_planner/terrain", rclcpp::QoS(1).reliable().transient_local(),
+      [this, &vehicle](const visualization_msgs::msg::MarkerArray & msg) {
+        auto mesh = convert_terrain(msg);
+        if (mesh.positions.empty()) {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          if (vehicle.grid_terrain_wcb1) {
+            vehicle.grid_terrain_wcb1.reset();
+            ++vehicle.grid_terrain_revision;
+          }
+          return;
+        }
+        const json metadata = {
+          {"layer", "grid_terrain"},
+          {"format", "triangles"},
+          {"frame_id", mesh.frame_id.empty() ? "map" : mesh.frame_id},
+          {"count", mesh.positions.size() / 3},
+          {"source", "live:" + vehicle.name},
+        };
+        auto payload = std::make_shared<std::string>(
+          cloud_response(metadata, mesh.positions, &mesh.colors));
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        vehicle.grid_terrain_wcb1 = std::move(payload);
+        ++vehicle.grid_terrain_revision;
       }));
     for (const auto & entry : std::array<std::pair<std::string, Track *>, 2>{
       std::make_pair("best_trajectory", &vehicle.trajectory),
@@ -773,6 +803,10 @@ public:
       vehicles[vehicle.name] = std::move(data);
     }
     const auto name = focus == "ackermann" ? focus : "diff_drive";
+    std::uint64_t grid_terrain_revision = 0;
+    for (const auto & vehicle : vehicles_) {
+      grid_terrain_revision += vehicle.grid_terrain_revision;
+    }
     return {{"map_frame", "map"}, {"server_time", wall_time()},
       {"use_sim_time", use_sim_time_},
       {"sim_clock_ready", sim_clock_received_ != Clock::time_point{} &&
@@ -782,6 +816,7 @@ public:
       {"mapping_running", target_running_unlocked("mapping", now)},
       {"exploration_running", target_running_unlocked("exploration", now)},
       {"selected_map", selected_map.value_or("")},
+      {"grid_terrain_revision", grid_terrain_revision},
       {"odom", {{"vehicle_pose", vehicles[name]["pose"]}}},
       {"vehicles", std::move(vehicles)}, {"mission", mission_state_unlocked()}};
   }
@@ -1382,6 +1417,59 @@ public:
       {"points", map_points_}, {"ground_points", ground_points_}, {"map", map_path_.string()}});
   }
 
+  HttpResponse grid_terrain_request(const MapSelection & selection, const std::string & preferred_robot)
+  {
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!preferred_robot.empty()) {
+        for (const auto & vehicle : vehicles_) {
+          if (vehicle.name == preferred_robot && vehicle.grid_terrain_wcb1) {
+            return HttpResponse::bytes(vehicle.grid_terrain_wcb1, "application/octet-stream");
+          }
+        }
+      }
+      for (const auto & vehicle : vehicles_) {
+        if (vehicle.grid_terrain_wcb1) {
+          return HttpResponse::bytes(vehicle.grid_terrain_wcb1, "application/octet-stream");
+        }
+      }
+    }
+    if (selection.entry && !selection.entry->global_map_path.empty()) {
+      const auto mesh_path = selection.entry->global_map_path.parent_path() / "GridMapMesh.wcb1";
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(mesh_path, ec)) {
+        const auto mtime = std::filesystem::last_write_time(mesh_path, ec);
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        if (grid_mesh_path_ != mesh_path || grid_mesh_mtime_ != mtime || !grid_mesh_wcb1_) {
+          std::ifstream in(mesh_path, std::ios::binary);
+          if (in) {
+            auto buffer = std::make_shared<std::string>(
+              std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (buffer->size() >= 8 && buffer->compare(0, 4, "WCB1") == 0) {
+              grid_mesh_path_ = mesh_path;
+              grid_mesh_mtime_ = mtime;
+              grid_mesh_wcb1_ = std::move(buffer);
+            }
+          }
+        }
+        if (grid_mesh_wcb1_) {
+          return HttpResponse::bytes(grid_mesh_wcb1_, "application/octet-stream");
+        }
+      }
+    }
+    const json empty_meta = {
+      {"layer", "grid_terrain"},
+      {"format", "triangles"},
+      {"frame_id", "map"},
+      {"count", 0},
+      {"available", false},
+    };
+    static const std::vector<float> empty_vec;
+    auto empty_payload = std::make_shared<std::string>(
+      cloud_response(empty_meta, empty_vec, &empty_vec));
+    return HttpResponse::bytes(std::move(empty_payload), "application/octet-stream");
+  }
+
   HttpResponse vehicle_action(const HttpRequest & request, const MapSelection & map)
   {
     auto * vehicle = find(request.body.value("robot", std::string{}));
@@ -1476,6 +1564,9 @@ public:
     if (path == "/api/coop/map" && request.method == "GET") {
       return map_request(map);
     }
+    if (path == "/api/coop/grid_terrain" && request.method == "GET") {
+      return grid_terrain_request(map, query(request, "robot"));
+    }
     if (path == "/api/coop/poses" && request.method == "GET") {
       return pose_response(query(request, "external_obstacles") == "1");
     }
@@ -1543,6 +1634,9 @@ public:
   std::filesystem::path map_path_;
   json map_points_ = json::array();
   json ground_points_ = json::array();
+  std::filesystem::path grid_mesh_path_;
+  std::filesystem::file_time_type grid_mesh_mtime_{};
+  std::shared_ptr<const std::string> grid_mesh_wcb1_;
   double teleop_deadzone_{0.08};
 };
 
