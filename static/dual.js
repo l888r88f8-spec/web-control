@@ -19,6 +19,136 @@ const targets = {
 const CORE_TARGETS = ["localization", "navigation"];
 const HW_TARGETS = ["chassis", "imu", "lidar"];
 const TEMPLATE_STORAGE_KEY = "web_control.dual.route_templates.v1";
+const PLANNER_REASON_LABELS = {
+  waiting_static_map: "等待静态地图构建",
+  waiting_cost_scene: "等待代价场景",
+  waiting_terrain: "等待地形数据",
+  waiting_distance_field: "等待距离场",
+  source_unverified: "等待地图来源校验",
+  source_mismatch: "地图来源不一致",
+  frame_mismatch: "地图坐标系不一致",
+  start_projection_failed: "起点无法投影到地面",
+  goal_projection_failed: "目标点无法投影到地面",
+  start_goal_projection_failed: "起点和目标点无法投影到地面",
+  failed_projection: "起终点无法投影到地面",
+  invalid_start: "起点无效",
+  invalid_goal: "目标点无效",
+  failed_raw_route: "找不到可行路线",
+  no_route: "找不到可行路线",
+  budget_exhausted: "搜索超出耗时上限",
+  latest_validation_invalid: "候选路径校验失败",
+  scene_latest_rejected: "候选路径校验失败",
+  "vehicle-capability-unconfigured": "车辆参数不完整",
+  not_ready: "规划器未就绪",
+  internal_error: "规划器内部错误",
+};
+
+function shortPlannerReason(code, detail) {
+  if (/build_failed|continuous ground surface|violated its bounds/i.test(detail || "")) {
+    return "静态地形图构建失败";
+  }
+  if (/invalid_options/i.test(detail || "")) {
+    return "规划参数配置无效";
+  }
+  if (/\b(tf|transform)\b|extrapolation/i.test(detail || "")) {
+    return "坐标变换不可用";
+  }
+  if (Object.hasOwn(PLANNER_REASON_LABELS, code)) {
+    return PLANNER_REASON_LABELS[code];
+  }
+  return detail || code || "未就绪";
+}
+
+function describeVehicleStartup(v) {
+  const agentOnline = Boolean(v?.agent_online);
+  const locRunning = Boolean(v?.processes?.localization?.running);
+  const navRunning = Boolean(v?.processes?.navigation?.running);
+  const locDiag = v?.localization_diag || null;
+  const pr = v?.planner_readiness || {};
+  const backend = (pr.planner || v?.processes?.navigation?.planner) === "original" ? "原全局" : "Grid";
+
+  const agent = agentOnline
+    ? { label: "代理在线", tone: "good" }
+    : { label: "代理离线", tone: "bad" };
+
+  let loc;
+  if (v?.online || locDiag?.ok) {
+    loc = { label: "定位正常", tone: "good" };
+  } else if (locDiag?.message) {
+    const msg = locDiag.message;
+    if (/Set an initial pose/i.test(msg)) loc = { label: "待设初值", tone: "warn" };
+    else if (/Registering the manual initial pose/i.test(msg)) loc = { label: "配准初值…", tone: "warn" };
+    else if (/Waiting for synchronized lidar/i.test(msg)) loc = { label: "待雷达数据", tone: "warn" };
+    else if (/Waiting for base-to-lidar TF/i.test(msg)) loc = { label: "待雷达TF", tone: "warn" };
+    else if (/registration failed/i.test(msg)) loc = { label: "配准失败", tone: "bad" };
+    else loc = { label: "定位等待中", tone: "warn" };
+  } else if (locRunning) {
+    loc = { label: "定位启动中", tone: "warn" };
+  } else {
+    loc = { label: "定位未启", tone: "idle" };
+  }
+
+  let nav;
+  if (pr.status === "ready") {
+    nav = { label: `${backend}就绪`, tone: "good" };
+  } else if (pr.status === "not_ready") {
+    const code = pr.code || "";
+    const detail = pr.detail || "";
+    if (/build_failed|invalid_options|rejected|violated|error/i.test(detail) ||
+        code === "source_mismatch" || code === "frame_mismatch" ||
+        code === "internal_error" || code === "vehicle-capability-unconfigured") {
+      nav = { label: `${backend}异常`, tone: "bad" };
+    } else if (code === "waiting_static_map") {
+      nav = { label: `${backend}建图中`, tone: "warn" };
+    } else if (code === "waiting_terrain" || code === "waiting_distance_field" || code === "waiting_cost_scene") {
+      nav = { label: `${backend}初始化`, tone: "warn" };
+    } else {
+      nav = { label: `${backend}未就绪`, tone: "warn" };
+    }
+  } else if (pr.status === "timeout") {
+    nav = { label: `${backend}超时`, tone: "bad" };
+  } else if (pr.status === "waiting_for_planner" || navRunning) {
+    nav = { label: `${backend}启动中`, tone: "warn" };
+  } else {
+    nav = { label: "导航未启", tone: "idle" };
+  }
+
+  const ready = loc.tone === "good" && nav.tone === "good";
+  let overallLabel;
+  let overallTone;
+  if (ready) {
+    overallLabel = "可导航";
+    overallTone = "good";
+  } else if (!agentOnline && loc.tone === "idle" && nav.tone === "idle") {
+    overallLabel = "离线";
+    overallTone = "bad";
+  } else if (loc.tone === "bad" || nav.tone === "bad") {
+    overallLabel = "启动异常";
+    overallTone = "bad";
+  } else if (loc.tone === "idle" && nav.tone === "idle") {
+    overallLabel = "未启动";
+    overallTone = "idle";
+  } else {
+    overallLabel = "启动中";
+    overallTone = "warn";
+  }
+
+  let note = "";
+  let noteTone = "warn";
+  if (pr.status === "not_ready" && (pr.code || pr.detail)) {
+    note = `${backend}：${shortPlannerReason(pr.code, pr.detail)}`;
+    noteTone = nav.tone === "bad" ? "bad" : "warn";
+  } else if (pr.status === "timeout") {
+    const sec = Number.isFinite(pr.age_sec) ? `${pr.age_sec.toFixed(0)}s` : "";
+    note = `${backend} 状态超时${sec ? `（${sec}）` : ""}`;
+    noteTone = "bad";
+  } else if (v?.planner_result?.status === "failure") {
+    note = `上次规划失败：${shortPlannerReason(v.planner_result.code, v.planner_result.detail)}`;
+    noteTone = "bad";
+  }
+
+  return { agent, loc, nav, ready, overallLabel, overallTone, note, noteTone };
+}
 
 function text(tag, value, className = "") {
   const element = document.createElement(tag);
@@ -574,6 +704,16 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     const statusBadge = text("span", "离线", "coop-badge");
     head.append(titleWrap, statusBadge);
 
+    const startupStrip = document.createElement("div");
+    startupStrip.className = "coop-startup-chips";
+    const agentChip = text("span", "代理离线", "coop-startup-chip");
+    const locChip = text("span", "定位未启", "coop-startup-chip");
+    const navChip = text("span", "导航未启", "coop-startup-chip");
+    startupStrip.append(agentChip, locChip, navChip);
+
+    const plannerNote = text("p", "", "coop-planner-note");
+    plannerNote.hidden = true;
+
     const locLine = text("p", "", "coop-vehicle-sub");
     locLine.hidden = true;
     const configLine = text("p", "", "coop-vehicle-meta");
@@ -606,11 +746,12 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       post("/api/coop/mission", { action: "recover_robot", robot: name })), "coop-mini-btn is-good");
     recoverBtn.hidden = true;
 
-    card.append(head, locLine, configLine, telemetryLine, coreList, hwDetails, recoverBtn);
+    card.append(head, startupStrip, plannerNote, locLine, configLine, telemetryLine, coreList, hwDetails, recoverBtn);
     cards.append(card);
 
     const refs = {
-      card, dot, statusBadge, locLine, configLine, telemetryLine, procRows, hwDetails, recoverBtn,
+      card, dot, statusBadge, agentChip, locChip, navChip, plannerNote,
+      locLine, configLine, telemetryLine, procRows, hwDetails, recoverBtn,
     };
     vehicleCardEls.set(name, refs);
     return refs;
@@ -690,17 +831,34 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       const statusEl = row.querySelector("[data-mini-status]");
       const poseEl = details.querySelector("[data-mini-pose]");
       const metaEl = details.querySelector("[data-mini-meta]");
+      const startup = describeVehicleStartup(v);
+      row.title = startup.note ? `${names[name]}：${startup.note}` : `聚焦${names[name]}`;
       if (statusEl) {
         const task = v.active_task_id ? `执行 M${v.active_task_id}` : (v.role && roles[v.role]) || "待命";
         const lockStatus = safety?.force_stop ? "急停锁定" : locked && "已锁定";
-        const alerts = [
-          !v.online && (v.agent_online ? "未定位" : "离线"),
+        const runtimeAlerts = [
           lockStatus,
           v.online && v.health && health[v.health],
-          v.online && conf !== null && conf < 0.7 && "定位置信度低",
+          v.online && conf !== null && conf < 0.7 && "置信度低",
           v.online && skew > 0.15 && "时钟偏差",
-        ];
-        statusEl.textContent = alerts.filter(Boolean).join(" · ") || task;
+        ].filter(Boolean);
+
+        let textValue;
+        let tone = startup.overallTone;
+        if (runtimeAlerts.length) {
+          textValue = runtimeAlerts.join(" · ");
+          tone = lockStatus || (v.health >= 2) ? "bad" : "warn";
+        } else if (startup.ready) {
+          textValue = `${startup.nav.label} · ${task}`;
+          tone = v.planner_result?.status === "failure" ? "warn" : "good";
+        } else if (!v.agent_online && startup.loc.tone === "idle" && startup.nav.tone === "idle") {
+          textValue = "代理离线";
+          tone = "bad";
+        } else {
+          textValue = `${startup.loc.label} · ${startup.nav.label}`;
+        }
+        statusEl.textContent = textValue;
+        statusEl.dataset.tone = tone;
       }
       if (poseEl) poseEl.textContent = formatPoseCompact(vehiclePose(name));
       if (metaEl) {
@@ -824,13 +982,28 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     for (const [name, caption] of Object.entries(names)) {
       const value = data.vehicles?.[name] || {};
       const refs = ensureVehicleCard(name, caption);
+      const startup = describeVehicleStartup(value);
       refs.card.classList.toggle("is-online", Boolean(value.online));
-      refs.statusBadge.textContent = [
-        value.online ? "已定位" : (value.agent_online ? "未定位" : "离线"),
-        value.agent_online ? "代理就绪" : "代理离线",
-      ].join(" · ");
+      refs.statusBadge.textContent = startup.overallLabel;
+      refs.statusBadge.dataset.tone = startup.overallTone;
+
+      refs.agentChip.textContent = startup.agent.label;
+      refs.agentChip.dataset.tone = startup.agent.tone;
+      refs.locChip.textContent = startup.loc.label;
+      refs.locChip.dataset.tone = startup.loc.tone;
+      refs.navChip.textContent = startup.nav.label;
+      refs.navChip.dataset.tone = startup.nav.tone;
+
+      if (startup.note) {
+        refs.plannerNote.textContent = startup.note;
+        refs.plannerNote.dataset.tone = startup.noteTone;
+        refs.plannerNote.hidden = false;
+      } else {
+        refs.plannerNote.hidden = true;
+      }
+
       const reason = value.health_reason || value.localization_status || "";
-      if (reason) {
+      if (reason && reason !== "ok") {
         refs.locLine.textContent = reason;
         refs.locLine.hidden = false;
       } else {

@@ -1708,6 +1708,21 @@ button.stop-log:disabled:hover,
   overflow-wrap: anywhere;
 }
 
+.coop-mini-status[data-tone="good"] {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.coop-mini-status[data-tone="warn"] {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.coop-mini-status[data-tone="bad"] {
+  color: var(--bad);
+  font-weight: 600;
+}
+
 .coop-mini-row.is-locked .coop-mini-status {
   color: var(--bad);
   font-weight: 700;
@@ -2056,6 +2071,70 @@ button.stop-log:disabled:hover,
 
 .coop-vehicle-card {
   border-inline-start: 4px solid var(--vehicle-color, var(--ios-blue));
+}
+
+.coop-badge[data-tone="good"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.coop-badge[data-tone="warn"] {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.coop-badge[data-tone="bad"] {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.coop-startup-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.coop-startup-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.coop-startup-chip[data-tone="good"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.coop-startup-chip[data-tone="warn"] {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.coop-startup-chip[data-tone="bad"] {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.coop-planner-note {
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: var(--warn-soft);
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.coop-planner-note[data-tone="bad"] {
+  background: var(--bad-soft);
+  color: var(--bad);
 }
 
 .coop-vehicle-sub,

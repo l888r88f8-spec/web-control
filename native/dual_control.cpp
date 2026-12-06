@@ -21,6 +21,8 @@
 #include <dddmr_coop_msgs/srv/mission_control.hpp>
 #include <dddmr_coop_msgs/srv/process_control.hpp>
 #include <dddmr_coop_msgs/srv/set_mission.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pcl/io/pcd_io.h>
@@ -172,6 +174,34 @@ struct Track
   Clock::time_point received{};
 };
 
+struct PlannerHeartbeat
+{
+  Clock::time_point received{};
+  bool ready = false;
+  std::string backend;
+  std::string code;
+  std::string detail;
+  json last_plan = nullptr;
+};
+
+struct LocalizationDiag
+{
+  Clock::time_point received{};
+  std::uint8_t level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+  std::string message;
+  std::optional<double> fitness;
+};
+
+json diagnostic_fields(const diagnostic_msgs::msg::DiagnosticStatus & status)
+{
+  json fields = json::object();
+  for (const auto & entry : status.values) {
+    fields[entry.key] = entry.value;
+  }
+  fields["detail"] = status.message;
+  return fields;
+}
+
 struct TimeModeNode
 {
   std::string name;
@@ -190,6 +220,16 @@ struct Vehicle
     path = {};
     trajectory = {};
     probe = {};
+  }
+
+  void clear_planner()
+  {
+    planner = {};
+  }
+
+  void clear_localization_diag()
+  {
+    localization_diag = {};
   }
 
   const std::string name;
@@ -211,15 +251,22 @@ struct Vehicle
   Clock::time_point safety_received{};
   json external_obstacles = json::array();
   Clock::time_point external_obstacles_received{};
+  PlannerHeartbeat planner;
+  LocalizationDiag localization_diag;
   bool time_synced = false;
   Track path, trajectory, probe;
 };
 
+std::optional<std::int32_t> target_pid(const ProcessStatus & status, std::string_view target_name)
+{
+  const auto item = std::find_if(status.targets.begin(), status.targets.end(),
+      [&](const auto & target) {return target.target == target_name && target.running;});
+  return item == status.targets.end() ? std::nullopt : std::make_optional(item->pid);
+}
+
 std::optional<std::int32_t> navigation_pid(const ProcessStatus & status)
 {
-  const auto navigation = std::find_if(status.targets.begin(), status.targets.end(),
-      [](const auto & target) {return target.target == "navigation" && target.running;});
-  return navigation == status.targets.end() ? std::nullopt : std::make_optional(navigation->pid);
+  return target_pid(status, "navigation");
 }
 
 bool control_path(std::string_view path)
@@ -276,6 +323,39 @@ public:
         mission_ = message;
         mission_received_ = Clock::now();
       });
+    diagnostics_sub_ = node.create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+      "/diagnostics", rclcpp::QoS(10),
+      [this](const diagnostic_msgs::msg::DiagnosticArray & message) {
+        const auto now = Clock::now();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (const auto & status : message.status) {
+          if (status.name != "FAST-LIO2 map localization") {
+            continue;
+          }
+          for (auto & vehicle : vehicles_) {
+            if (status.hardware_id == vehicle.name + "/base_link" ||
+              status.hardware_id == vehicle.name + "_base_link")
+            {
+              LocalizationDiag diag;
+              diag.received = now;
+              diag.level = status.level;
+              diag.message = status.message;
+              for (const auto & kv : status.values) {
+                if (kv.key == "registration_fitness_m2") {
+                  try {
+                    const double val = std::stod(kv.value);
+                    if (std::isfinite(val)) {
+                      diag.fitness = val;
+                    }
+                  } catch (...) {
+                  }
+                }
+              }
+              vehicle.localization_diag = std::move(diag);
+            }
+          }
+        }
+      });
     for (auto & vehicle : vehicles_) {
       setup_vehicle(vehicle);
     }
@@ -321,13 +401,51 @@ public:
       [this, &vehicle](const ProcessStatus & msg) {
         if (msg.robot_id == vehicle.name) {
           std::lock_guard<std::mutex> lock(state_mutex_);
-          const auto previous_pid = navigation_pid(vehicle.processes);
-          if (previous_pid && previous_pid != navigation_pid(msg)) {
+          const auto previous_nav = navigation_pid(vehicle.processes);
+          const auto current_nav = navigation_pid(msg);
+          if (previous_nav && previous_nav != current_nav) {
             vehicle.clear_tracks();
+            vehicle.clear_planner();
+          }
+          const auto previous_loc = target_pid(vehicle.processes, "localization");
+          const auto current_loc = target_pid(msg, "localization");
+          if (previous_loc && previous_loc != current_loc) {
+            vehicle.clear_localization_diag();
           }
           vehicle.processes = msg;
           vehicle.process_received = Clock::now();
         }
+      }));
+    subscriptions.push_back(node_.create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+      prefix + "/navigation/planner_readiness", rclcpp::QoS(1).reliable().durability_volatile(),
+      [this, &vehicle](const diagnostic_msgs::msg::DiagnosticArray & msg) {
+        using DiagnosticStatus = diagnostic_msgs::msg::DiagnosticStatus;
+        const auto readiness = std::find_if(msg.status.begin(), msg.status.end(),
+          [](const auto & status) {
+            return status.name == "navigation/planner_readiness" &&
+                   (status.hardware_id == "grid" || status.hardware_id == "original");
+          });
+        if (readiness == msg.status.end()) {
+          return;
+        }
+        PlannerHeartbeat heartbeat;
+        heartbeat.received = Clock::now();
+        heartbeat.ready = readiness->level == DiagnosticStatus::OK;
+        heartbeat.backend = readiness->hardware_id;
+        const auto fields = diagnostic_fields(*readiness);
+        heartbeat.code = fields.value("code", "");
+        heartbeat.detail = fields.value("detail", "");
+        for (const auto & status : msg.status) {
+          if (status.name == "navigation/last_plan" && status.hardware_id == readiness->hardware_id) {
+            auto result = diagnostic_fields(status);
+            result["status"] = status.level == DiagnosticStatus::OK ? "success" :
+              status.level == DiagnosticStatus::WARN ? "canceled" : "failure";
+            heartbeat.last_plan = std::move(result);
+            break;
+          }
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        vehicle.planner = std::move(heartbeat);
       }));
     subscriptions.push_back(node_.create_subscription<MotionState>(
       prefix + "/coop/motion_state", rclcpp::SensorDataQoS().keep_last(1),
@@ -557,6 +675,74 @@ public:
         for (const auto & entry : vehicle.processes.targets) {
           data["processes"][entry.target] = process(entry);
         }
+      }
+      {
+        const bool agent_online = data["agent_online"] == true;
+        const bool nav_running = vehicle_target_running(vehicle, "navigation", now);
+        std::string active_planner;
+        if (agent_online) {
+          for (const auto & entry : vehicle.processes.targets) {
+            if (entry.target == "navigation") {
+              active_planner = entry.active_planner;
+              break;
+            }
+          }
+        }
+        const bool has_heartbeat = vehicle.planner.received != Clock::time_point{};
+        const double age_sec = has_heartbeat ?
+          std::chrono::duration<double>(now - vehicle.planner.received).count() : 0.0;
+        const bool heartbeat_fresh = has_heartbeat && age_sec <= 3.0;
+        const std::string planner_name = !vehicle.planner.backend.empty() ?
+          vehicle.planner.backend : active_planner;
+        if (heartbeat_fresh) {
+          data["planner_readiness"] = {
+            {"ready", vehicle.planner.ready},
+            {"status", vehicle.planner.ready ? "ready" : "not_ready"},
+            {"planner", planner_name},
+            {"code", vehicle.planner.code},
+            {"detail", vehicle.planner.detail},
+            {"age_sec", age_sec}};
+          data["planner_result"] = vehicle.planner.last_plan;
+        } else if (agent_online && !nav_running) {
+          data["planner_readiness"] = {
+            {"ready", false},
+            {"status", "stopped"},
+            {"planner", active_planner},
+            {"code", ""},
+            {"detail", ""},
+            {"age_sec", nullptr}};
+          data["planner_result"] = nullptr;
+        } else if (has_heartbeat) {
+          data["planner_readiness"] = {
+            {"ready", false},
+            {"status", "timeout"},
+            {"planner", planner_name},
+            {"code", vehicle.planner.code},
+            {"detail", vehicle.planner.detail},
+            {"age_sec", age_sec}};
+          data["planner_result"] = vehicle.planner.last_plan;
+        } else {
+          data["planner_readiness"] = {
+            {"ready", false},
+            {"status", nav_running ? "waiting_for_planner" : "stopped"},
+            {"planner", active_planner},
+            {"code", ""},
+            {"detail", ""},
+            {"age_sec", nullptr}};
+          data["planner_result"] = nullptr;
+        }
+      }
+      if (vehicle.localization_diag.received != Clock::time_point{} &&
+        now - vehicle.localization_diag.received <= 4s)
+      {
+        data["localization_diag"] = {
+          {"ok", vehicle.localization_diag.level == diagnostic_msgs::msg::DiagnosticStatus::OK},
+          {"level", vehicle.localization_diag.level},
+          {"message", vehicle.localization_diag.message},
+          {"fitness", vehicle.localization_diag.fitness ?
+            json(*vehicle.localization_diag.fitness) : json(nullptr)}};
+      } else {
+        data["localization_diag"] = nullptr;
       }
       if (now - vehicle.motion_received <= 500ms) {
         data["locked"] = vehicle.motion.locked;
@@ -1338,6 +1524,7 @@ public:
   rclcpp::Client<SetMission>::SharedPtr tasks_client_;
   rclcpp::Client<SetMission>::SharedPtr append_tasks_client_;
   rclcpp::Subscription<MissionState>::SharedPtr mission_sub_;
+  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_sub_;
   std::mutex map_mutex_;
   std::filesystem::path map_path_;
   json map_points_ = json::array();
