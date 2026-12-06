@@ -593,13 +593,23 @@ public:
   HttpResponse pose_response(bool include_external_obstacles) const
   {
     json poses = json::object();
+    json trajectories = json::object();
+    json probes = json::object();
     json ranges = json::object();
     std::vector<float> points;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       const auto now = Clock::now();
+      const bool mission_ok = mission_available_unlocked();
       for (const auto & vehicle : vehicles_) {
-        poses[vehicle.name] = vehicle_pose(vehicle, find_summary(vehicle.name)).first;
+        const auto * summary = find_summary(vehicle.name);
+        auto [current_pose, has_fresh_tf] = vehicle_pose(vehicle, summary);
+        const bool online = has_fresh_tf || (summary && mission_ok && summary->online);
+        poses[vehicle.name] = std::move(current_pose);
+        trajectories[vehicle.name] = online && now - vehicle.trajectory.received <= 4s ?
+          vehicle.trajectory.values : json::array();
+        probes[vehicle.name] = online && now - vehicle.probe.received <= 4s ?
+          vehicle.probe.values : json::array();
         if (!include_external_obstacles) {
           continue;
         }
@@ -615,10 +625,14 @@ public:
       }
     }
     if (!include_external_obstacles) {
-      return HttpResponse::json(std::move(poses));
+      return HttpResponse::json({
+        {"poses", std::move(poses)},
+        {"trajectories", std::move(trajectories)},
+        {"probes", std::move(probes)}});
     }
     const json metadata = {{"format", "points"}, {"count", points.size() / 3},
-      {"poses", std::move(poses)}, {"obstacle_ranges", std::move(ranges)}};
+      {"poses", std::move(poses)}, {"trajectories", std::move(trajectories)},
+      {"probes", std::move(probes)}, {"obstacle_ranges", std::move(ranges)}};
     return HttpResponse::bytes(
       std::make_shared<const std::string>(cloud_response(metadata, points, nullptr)),
       "application/octet-stream");

@@ -291,6 +291,8 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
   let latest = {};
   let livePoses = null;
   let liveExternalObstacles = null;
+  let liveTrajectories = null;
+  let liveProbes = null;
   let pointCloud = null;
   let groundCloud = null;
   let simScene = null;
@@ -513,6 +515,14 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
     return liveExternalObstacles?.[name] ?? latest.vehicles?.[name]?.external_obstacles;
   }
 
+  function vehicleTrajectory(name) {
+    return liveTrajectories?.[name] ?? latest.vehicles?.[name]?.trajectory ?? [];
+  }
+
+  function vehicleProbe(name) {
+    return liveProbes?.[name] ?? latest.vehicles?.[name]?.probe ?? [];
+  }
+
   function paintVehicle(name, flags) {
     const pose = flags.showVehicle === false ? null : vehiclePose(name);
     marker(robots, name, () => vehicleModel(pose, colors[name], name), pose, 0);
@@ -524,8 +534,8 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       const data = latest.vehicles?.[name] || {};
       paintVehicle(name, flags);
       line(name + "/path", data.path || [], color, 1, flags.showPaths !== false);
-      line(name + "/trajectory", data.trajectory || [], color, 0.8, flags.showTrajectory !== false);
-      line(name + "/probe", data.probe || [], 0x22c55e, 0.72, flags.showTrajectory !== false);
+      line(name + "/trajectory", vehicleTrajectory(name), color, 0.8, flags.showTrajectory !== false);
+      line(name + "/probe", vehicleProbe(name), 0x22c55e, 0.72, flags.showTrajectory !== false);
       updateExternalObstacles(name, externalObstaclePoints(name));
     }
     const submitted = (latest.mission?.tasks || []).map((item) => ({ ...item, _draft: false }));
@@ -1181,9 +1191,11 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
       }
     },
     get showExternalObstacles() { return showExternalObstacles; },
-    updateMotion(snapshot, flags) {
+    updateMotion(snapshot, flags = {}) {
       if (snapshot === null && livePoses === null) return;
       livePoses = snapshot?.poses ?? snapshot;
+      liveTrajectories = snapshot?.trajectories ?? null;
+      liveProbes = snapshot?.probes ?? null;
       liveExternalObstacles = null;
       if (snapshot?.obstacle_ranges) {
         liveExternalObstacles = {};
@@ -1196,8 +1208,10 @@ export function createDualView({ post, get, toThree, makeCloud, marker, vehicleM
         }
       }
       if (!root.visible) return;
-      for (const name of Object.keys(names)) {
+      for (const [name, color] of Object.entries(colors)) {
         paintVehicle(name, flags);
+        line(name + "/trajectory", vehicleTrajectory(name), color, 0.8, flags.showTrajectory !== false);
+        line(name + "/probe", vehicleProbe(name), 0x22c55e, 0.72, flags.showTrajectory !== false);
         updateExternalObstacles(name, externalObstaclePoints(name));
         const poseEl = panel.querySelector(`[data-mini-details="${name}"] [data-mini-pose]`);
         if (poseEl) {
