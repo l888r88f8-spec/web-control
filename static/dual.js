@@ -313,7 +313,22 @@ function makeTaskPin(item, toThree, color, draft = false) {
   return group;
 }
 
-function loadTemplates() {
+const BUILTIN_ROUTE_TEMPLATES = [
+  {
+    name: "双车协同_6点测试",
+    builtin: true,
+    tasks: [
+      { task_id: 1, x: 29.6728, y: 3.5675, z: -0.1209, yaw: 0.1594, preferred_robot: "auto" },
+      { task_id: 2, x: 23.0427, y: 12.5602, z: -0.1640, yaw: 0.1929, preferred_robot: "auto" },
+      { task_id: 3, x: 19.5893, y: 3.0769, z: -0.1542, yaw: 0.8890, preferred_robot: "auto" },
+      { task_id: 4, x: 6.4848, y: -10.9212, z: -0.1670, yaw: 0.1824, preferred_robot: "auto" },
+      { task_id: 5, x: 28.6905, y: -4.5594, z: -0.1058, yaw: 3.1398, preferred_robot: "auto" },
+      { task_id: 6, x: 2.0249, y: 11.8435, z: -0.2340, yaw: 0.9414, preferred_robot: "auto" },
+    ],
+  },
+];
+
+function loadUserTemplates() {
   try {
     const raw = window.localStorage.getItem(TEMPLATE_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
@@ -321,6 +336,18 @@ function loadTemplates() {
   } catch {
     return [];
   }
+}
+
+function loadTemplates() {
+  const user = loadUserTemplates();
+  const seen = new Set(user.map((t) => t.name));
+  const merged = [...user];
+  for (const tpl of BUILTIN_ROUTE_TEMPLATES) {
+    if (!seen.has(tpl.name)) {
+      merged.push({ ...tpl, tasks: tpl.tasks.map((pt) => ({ ...pt })) });
+    }
+  }
+  return merged;
 }
 
 function saveTemplates(list) {
@@ -1477,7 +1504,7 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
         const name = window.prompt("输入实验路线模板名称：", `路线_${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`);
         if (!name || !name.trim()) return;
         const trimmed = name.trim();
-        const templates = loadTemplates().filter((t) => t.name !== trimmed);
+        const templates = loadUserTemplates().filter((t) => t.name !== trimmed);
         templates.unshift({ name: trimmed, tasks: sourceTasks });
         saveTemplates(templates.slice(0, 20));
         renderTemplatePicker();
@@ -1507,7 +1534,12 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       document.getElementById("coopTemplateDelete")?.addEventListener("click", () => {
         const select = document.getElementById("coopTemplateSelect");
         if (!select?.value) return;
-        const remaining = loadTemplates().filter((t) => t.name !== select.value);
+        const user = loadUserTemplates();
+        const remaining = user.filter((t) => t.name !== select.value);
+        if (remaining.length === user.length && BUILTIN_ROUTE_TEMPLATES.some((t) => t.name === select.value)) {
+          setFeedback("内置模板不可删除", "err");
+          return;
+        }
         saveTemplates(remaining);
         renderTemplatePicker();
         setFeedback("模板已删除");
