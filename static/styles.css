@@ -3332,3 +3332,45 @@ button.stop-log:disabled:hover,
     min-width: 176px;
   }
 }
+
+/* --- Point Cloud Height Colorbar Legend --- */
+.cloud-height-legend {
+  position: absolute;
+  z-index: 6;
+  left: 14px;
+  bottom: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  background: rgba(11, 18, 32, 0.84);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--shadow-soft);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.cloud-height-legend[hidden] {
+  display: none;
+}
+
+.cloud-legend-title {
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.cloud-legend-val {
+  color: #94a3b8;
+}
+
+.cloud-legend-bar {
+  width: 112px;
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb 0%, #06b6d4 16%, #22c55e 34%, #facc15 56%, #f97316 78%, #ef4444 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}

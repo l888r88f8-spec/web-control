@@ -5,6 +5,63 @@ const names = { diff_drive: "差速车", ackermann: "阿克曼车" };
 const colors = { diff_drive: 0x76beca, ackermann: 0xe7ac68 };
 const priorMapColor = 0x9ea9ad;
 const priorGroundColor = 0x728884;
+const CLOUD_HEIGHT_STOPS = [
+  [0.00, 0.15, 0.39, 0.92], // deep blue (floor)
+  [0.16, 0.02, 0.71, 0.83], // bright cyan (low ramp)
+  [0.34, 0.13, 0.77, 0.37], // emerald green (deck / mid-low)
+  [0.56, 0.98, 0.80, 0.08], // vivid yellow (mid wall)
+  [0.78, 0.98, 0.45, 0.09], // orange (upper wall)
+  [1.00, 0.94, 0.27, 0.27], // coral red (wall top)
+];
+
+function buildHeightColoredCloud(pts, toThree, pointSize = 2.4, opacity = 0.92) {
+  const n = pts.length;
+  const positions = new Float32Array(n * 3);
+  const colorsBuf = new Float32Array(n * 3);
+  const zs = [];
+  zs.length = 0;
+  for (let i = 0; i < n; i += 1) {
+    const p = pts[i];
+    const v = toThree(p[0], p[1], p[2]);
+    positions[i * 3] = v.x;
+    positions[i * 3 + 1] = v.y;
+    positions[i * 3 + 2] = v.z;
+    if (Number.isFinite(p[2])) zs.push(p[2]);
+  }
+  zs.sort((a, b) => a - b);
+  const zMin = zs.length ? zs[Math.floor(zs.length * 0.02)] : -0.2;
+  const zMaxRaw = zs.length ? zs[Math.floor(zs.length * 0.98)] : 2.8;
+  const zMax = zMaxRaw > zMin + 0.15 ? zMaxRaw : zMin + 1.0;
+  const invSpan = 1 / (zMax - zMin);
+
+  for (let i = 0; i < n; i += 1) {
+    const z = Number.isFinite(pts[i][2]) ? pts[i][2] : zMin;
+    const t = Math.max(0, Math.min(1, (z - zMin) * invSpan));
+    let s = 0;
+    while (s < CLOUD_HEIGHT_STOPS.length - 2 && t > CLOUD_HEIGHT_STOPS[s + 1][0]) s += 1;
+    const lo = CLOUD_HEIGHT_STOPS[s];
+    const hi = CLOUD_HEIGHT_STOPS[s + 1];
+    const f = (t - lo[0]) / Math.max(1e-6, hi[0] - lo[0]);
+    colorsBuf[i * 3] = lo[1] + (hi[1] - lo[1]) * f;
+    colorsBuf[i * 3 + 1] = lo[2] + (hi[2] - lo[2]) * f;
+    colorsBuf[i * 3 + 2] = lo[3] + (hi[3] - lo[3]) * f;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(colorsBuf, 3));
+  const mat = new THREE.PointsMaterial({
+    color: 0xffffff,
+    size: pointSize,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity,
+    vertexColors: true,
+  });
+  const cloud = new THREE.Points(geo, mat);
+  cloud.userData.zRange = [zMin, zMax];
+  return cloud;
+}
 const taskStates = ["待分配", "执行中", "已完成", "待接管", "失败", "已取消"];
 const taskColors = [0xef4444, 0xf97316, 0x22c55e, 0xef4444, 0xef4444, 0xef4444];
 const taskTone = ["pending", "active", "done", "reassigned", "failed", "canceled"];
@@ -19,6 +76,7 @@ const targets = {
 const CORE_TARGETS = ["localization", "navigation"];
 const HW_TARGETS = ["chassis", "imu", "lidar"];
 const TEMPLATE_STORAGE_KEY = "web_control.dual.route_templates.v1";
+const DUAL_LAYER_STORAGE_KEY = "web_control.dual.layers.v1";
 const PLANNER_REASON_LABELS = {
   waiting_static_map: "等待静态地图构建",
   waiting_cost_scene: "等待代价场景",
@@ -273,6 +331,26 @@ function saveTemplates(list) {
   }
 }
 
+function loadDualLayerPrefs() {
+  try {
+    const raw = window.localStorage.getItem(DUAL_LAYER_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDualLayerPref(key, value) {
+  try {
+    const current = loadDualLayerPrefs();
+    current[key] = Boolean(value);
+    window.localStorage.setItem(DUAL_LAYER_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // Ignore storage quota errors cleanly.
+  }
+}
+
 export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTerrain, marker, vehicleModel, render, stop, onCamera }) {
   const root = new THREE.Group();
   const robots = new THREE.Group();
@@ -295,9 +373,12 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
   let liveProbes = null;
   let pointCloud = null;
   let groundCloud = null;
+  let cachedMapPts = [];
+  let cachedGroundPts = [];
   let gridTerrainMesh = null;
   let simScene = null;
   let showPriorMap = true;
+  let colorPriorByHeight = true;
   let showGridTerrain = true;
   let showSimScene = true;
   let showExternalObstacles = true;
@@ -371,9 +452,47 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     }
   }
 
+  function updateCloudLegend() {
+    const legend = document.getElementById("dualCloudLegend");
+    if (!legend) return;
+    const visible = Boolean(root.visible && showPriorMap && colorPriorByHeight && pointCloud?.userData?.zRange);
+    legend.hidden = !visible;
+    if (visible) {
+      const [zMin, zMax] = pointCloud.userData.zRange;
+      const minEl = document.getElementById("dualCloudLegendMin");
+      const maxEl = document.getElementById("dualCloudLegendMax");
+      if (minEl) minEl.textContent = `${zMin.toFixed(1)} m`;
+      if (maxEl) maxEl.textContent = `${zMax.toFixed(1)} m`;
+    }
+  }
+
   function applyMapVisibility() {
     if (pointCloud) pointCloud.visible = showPriorMap;
-    if (groundCloud) groundCloud.visible = showPriorMap;
+    if (groundCloud) groundCloud.visible = showPriorMap && !colorPriorByHeight;
+    updateCloudLegend();
+  }
+
+  function rebuildMapObjects() {
+    clearMapObjects();
+    if (cachedMapPts.length > 0) {
+      pointCloud = colorPriorByHeight
+        ? buildHeightColoredCloud(cachedMapPts, toThree, 2.4, 0.92)
+        : (makeCloud
+          ? makeCloud(cachedMapPts, priorMapColor, { pointSize: 1.8, opacity: 0.48, flatColor: true })
+          : new THREE.Points(
+              new THREE.BufferGeometry().setFromPoints(cachedMapPts.map(([x, y, z]) => toThree(x, y, z))),
+              new THREE.PointsMaterial({ color: priorMapColor, size: 1.8, sizeAttenuation: false, opacity: 0.48, transparent: true }),
+            ));
+      root.add(pointCloud);
+    }
+    if (cachedGroundPts.length > 0) {
+      groundCloud = new THREE.Points(
+        new THREE.BufferGeometry().setFromPoints(cachedGroundPts.map(([x, y, z]) => toThree(x, y, z))),
+        new THREE.PointsMaterial({ color: priorGroundColor, size: 1.5, sizeAttenuation: false, opacity: 0.19, transparent: true }),
+      );
+      root.add(groundCloud);
+    }
+    applyMapVisibility();
   }
 
   function applyGridTerrainVisibility() {
@@ -471,26 +590,9 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     }
     mapPending = true;
     get("/api/coop/map").then((data) => {
-      clearMapObjects();
-      const pts = Array.isArray(data.points) ? data.points : [];
-      const gpts = Array.isArray(data.ground_points) ? data.ground_points : [];
-      if (pts.length > 0) {
-        pointCloud = makeCloud
-          ? makeCloud(pts, priorMapColor, { pointSize: 1.8, opacity: 0.48, flatColor: true })
-          : new THREE.Points(
-              new THREE.BufferGeometry().setFromPoints(pts.map(([x, y, z]) => toThree(x, y, z))),
-              new THREE.PointsMaterial({ color: priorMapColor, size: 1.8, sizeAttenuation: false, opacity: 0.48, transparent: true }),
-            );
-        root.add(pointCloud);
-      }
-      if (gpts.length > 0) {
-        groundCloud = new THREE.Points(
-          new THREE.BufferGeometry().setFromPoints(gpts.map(([x, y, z]) => toThree(x, y, z))),
-          new THREE.PointsMaterial({ color: priorGroundColor, size: 1.5, sizeAttenuation: false, opacity: 0.19, transparent: true }),
-        );
-        root.add(groundCloud);
-      }
-      applyMapVisibility();
+      cachedMapPts = Array.isArray(data.points) ? data.points : [];
+      cachedGroundPts = Array.isArray(data.ground_points) ? data.ground_points : [];
+      rebuildMapObjects();
       mapSource = requestedMap;
       mapFailedFor = "";
       frameCloudObject(pointCloud || groundCloud);
@@ -1234,8 +1336,11 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
         refreshMap();
         refreshSimScene();
         refreshGridTerrain();
+        updateCloudLegend();
         updatePanel(data);
         paint(flags);
+      } else {
+        updateCloudLegend();
       }
     },
     get showExternalObstacles() { return showExternalObstacles; },
@@ -1276,6 +1381,7 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       root.visible = false;
       panel.hidden = true;
       if (hudBar) hudBar.hidden = true;
+      updateCloudLegend();
     },
     attach(onFocus) {
       let selectedFocus = focus.value;
@@ -1411,26 +1517,51 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
         frameCloudObject(pointCloud || groundCloud || (showSimScene ? simScene?.group : null));
       });
 
-      document.getElementById("dualSimSceneLayer")?.addEventListener("change", (event) => {
-        showSimScene = event.target.checked;
+      const savedDualLayers = loadDualLayerPrefs();
+      const bindDualLayerToggle = (id, key, apply) => {
+        const box = document.getElementById(id);
+        if (!box) return;
+        if (typeof savedDualLayers[key] === "boolean") {
+          box.checked = savedDualLayers[key];
+          apply(box.checked);
+        }
+        box.addEventListener("change", (event) => {
+          const checked = event.target.checked;
+          saveDualLayerPref(key, checked);
+          apply(checked);
+        });
+      };
+
+      bindDualLayerToggle("dualSimSceneLayer", "sim_scene", (checked) => {
+        showSimScene = checked;
         applySimSceneVisibility();
         render();
       });
 
-      document.getElementById("dualPriorMapLayer")?.addEventListener("change", (event) => {
-        showPriorMap = event.target.checked;
+      bindDualLayerToggle("dualPriorMapLayer", "prior_map", (checked) => {
+        showPriorMap = checked;
         applyMapVisibility();
         render();
       });
 
-      document.getElementById("dualGridTerrainLayer")?.addEventListener("change", (event) => {
-        showGridTerrain = event.target.checked;
+      bindDualLayerToggle("dualCloudHeightColor", "cloud_height_color", (checked) => {
+        colorPriorByHeight = checked;
+        if (cachedMapPts.length > 0) {
+          rebuildMapObjects();
+        } else {
+          updateCloudLegend();
+        }
+        render();
+      });
+
+      bindDualLayerToggle("dualGridTerrainLayer", "grid_terrain", (checked) => {
+        showGridTerrain = checked;
         applyGridTerrainVisibility();
         render();
       });
 
-      document.getElementById("dualExternalObsLayer")?.addEventListener("change", (event) => {
-        showExternalObstacles = event.target.checked;
+      bindDualLayerToggle("dualExternalObsLayer", "external_obstacles", (checked) => {
+        showExternalObstacles = checked;
         paint();
       });
 

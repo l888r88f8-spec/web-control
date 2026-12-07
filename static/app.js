@@ -223,7 +223,7 @@ const state = {
   // Mirror of the shared preprocessor's crop bounds, polled through
   // /api/state. Null until that node answers.
   perceptionWindow: null,
-  camera: { yaw: -0.72, pitch: 0.82, distance: 58, target: new THREE.Vector3(0, 0, 0) },
+  camera: { yaw: -0.72, pitch: 0.82, distance: 58, target: new THREE.Vector3(0, 0, 0), ortho: false },
   pointer: { active: false, button: 0, start: null, previous: null, selecting: false, touches: new Map(), touchStart: null },
 };
 
@@ -242,7 +242,19 @@ const SCENE_BG = 0x0b0f19;
 const WORKBENCH_MAP_BACKGROUND = 0x252c2e;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SCENE_BG);
-const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 5000);
+const CAMERA_FOV_DEG = 55;
+const CAMERA_HALF_FOV_TAN = Math.tan((CAMERA_FOV_DEG * Math.PI) / 360);
+const perspectiveCamera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, 0.1, 5000);
+const orthoCamera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 5000);
+function activeCamera() {
+  return state.camera.ortho ? orthoCamera : perspectiveCamera;
+}
+function syncCameraModeButtons() {
+  const topBtn = document.querySelector('#mapCameraTools [data-dock-cam="top"]');
+  const isoBtn = document.querySelector('#mapCameraTools [data-dock-cam="iso"]');
+  if (topBtn) topBtn.classList.toggle("active", Boolean(state.camera.ortho));
+  if (isoBtn) isoBtn.classList.toggle("active", !state.camera.ortho);
+}
 const renderer = new THREE.WebGLRenderer({ canvas: mapCanvas3d, antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setClearColor(0x0b0f19, 1);
@@ -756,20 +768,39 @@ function resizeAll() {
   lastRenderWidth = width;
   lastRenderHeight = height;
   renderer.setSize(width, height, false);
-  camera.aspect = width / height;
-  camera.updateProjectionMatrix();
+  perspectiveCamera.aspect = width / height;
+  perspectiveCamera.updateProjectionMatrix();
   return true;
 }
 
 function updateCamera() {
-  const { yaw, pitch, distance, target } = state.camera;
+  const { yaw, pitch, distance, target, ortho } = state.camera;
+  if (ortho) {
+    const aspect = (lastRenderWidth > 0 && lastRenderHeight > 0)
+      ? lastRenderWidth / lastRenderHeight
+      : (perspectiveCamera.aspect || 1);
+    const halfH = Math.max(1, distance * CAMERA_HALF_FOV_TAN);
+    const halfW = halfH * aspect;
+    orthoCamera.left = -halfW;
+    orthoCamera.right = halfW;
+    orthoCamera.top = halfH;
+    orthoCamera.bottom = -halfH;
+    orthoCamera.updateProjectionMatrix();
+    orthoCamera.position.set(target.x, target.y + Math.max(200, distance * 2), target.z);
+    orthoCamera.up.set(-Math.cos(yaw), 0, -Math.sin(yaw));
+    orthoCamera.lookAt(target);
+    orthoCamera.updateMatrixWorld();
+    return;
+  }
   const cp = Math.cos(pitch);
-  camera.position.set(
+  perspectiveCamera.up.set(0, 1, 0);
+  perspectiveCamera.position.set(
     target.x + Math.cos(yaw) * cp * distance,
     target.y + Math.sin(pitch) * distance,
     target.z + Math.sin(yaw) * cp * distance,
   );
-  camera.lookAt(target);
+  perspectiveCamera.lookAt(target);
+  perspectiveCamera.updateMatrixWorld();
 }
 
 let mapRenderFrame = null;
@@ -800,7 +831,7 @@ function render() {
   if (document.hidden) return;
   const gridMoving = syncMapViewportDuringGridTransition();
   updateCamera();
-  renderer.render(scene, camera);
+  renderer.render(scene, activeCamera());
   if (mapViewActive()) {
     fpsMeter.markFrame();
     if (gridMoving) mapRenderFrame = requestAnimationFrame(render);
@@ -846,7 +877,7 @@ function setMapPickRay(event) {
   const rect = mapCanvas3d.getBoundingClientRect();
   pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
   pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNdc, camera);
+  raycaster.setFromCamera(pointerNdc, activeCamera());
 }
 
 function groundIntersection(event, height = 0) {
@@ -925,9 +956,12 @@ function setSelectionFromPoint(point, yaw = 0) {
 }
 
 function panCameraByScreenDelta(dx, dy) {
-  const scale = state.camera.distance * 0.0018;
-  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
-  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+  const cam = activeCamera();
+  const scale = state.camera.ortho && lastRenderHeight > 0
+    ? (2 * state.camera.distance * CAMERA_HALF_FOV_TAN) / lastRenderHeight
+    : state.camera.distance * 0.0018;
+  const right = new THREE.Vector3().setFromMatrixColumn(cam.matrix, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(cam.matrix, 1);
   state.camera.target.addScaledVector(right, -dx * scale);
   state.camera.target.addScaledVector(up, dy * scale);
   ensureMapRenderLoop();
@@ -935,7 +969,9 @@ function panCameraByScreenDelta(dx, dy) {
 
 function rotateCameraByScreenDelta(dx, dy) {
   state.camera.yaw += dx * 0.006;
-  state.camera.pitch = Math.max(0.18, Math.min(1.38, state.camera.pitch + dy * 0.006));
+  if (!state.camera.ortho) {
+    state.camera.pitch = Math.max(0.18, Math.min(1.38, state.camera.pitch + dy * 0.006));
+  }
   ensureMapRenderLoop();
 }
 
@@ -6811,7 +6847,8 @@ function doDeferredLayoutFlush() {
   updateHudPlacement();
   // Any reveal deferred for the grid slide may now measure settled geometry.
   flushPendingMappingJoystickReveal();
-  renderer.render(scene, camera); // synchronous settle frame
+  updateCamera();
+  renderer.render(scene, activeCamera()); // synchronous settle frame
 }
 
 function handleLayoutTransitionEnd(event) {
@@ -7263,17 +7300,22 @@ function attachEvents() {
     });
   }
 
+  syncCameraModeButtons();
   document.getElementById("mapCameraTools")?.addEventListener("click", (event) => {
     const camBtn = event.target.closest("[data-dock-cam]");
     if (!camBtn) return;
     const mode = camBtn.dataset.dockCam;
     if (mode === "top") {
-      state.camera.pitch = 1.38;
+      state.camera.ortho = true;
+      state.camera.pitch = Math.PI / 2;
       state.camera.yaw = -Math.PI / 2;
+      syncCameraModeButtons();
       ensureMapRenderLoop();
     } else if (mode === "iso") {
+      state.camera.ortho = false;
       state.camera.pitch = 0.72;
       state.camera.yaw = 0.85;
+      syncCameraModeButtons();
       ensureMapRenderLoop();
     } else if (mode === "fit") {
       const isMapping = state.view === "mapping";
@@ -7451,6 +7493,73 @@ function attachEvents() {
     state.showMappingVehicle = event.target.checked;
     updateMappingVehicleMarker();
   });
+
+  // Persist all overlay / mapping / dual-mirrored layer checkboxes across reloads.
+  {
+    const UI_LAYER_STORAGE_KEY = "web_control.ui.layers.v1";
+    const loadUiLayerPrefs = () => {
+      try {
+        const raw = window.localStorage.getItem(UI_LAYER_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    };
+    const saveUiLayerPref = (key, value) => {
+      try {
+        const current = loadUiLayerPrefs();
+        current[key] = Boolean(value);
+        window.localStorage.setItem(UI_LAYER_STORAGE_KEY, JSON.stringify(current));
+      } catch {
+        // Ignore storage quota errors cleanly.
+      }
+    };
+    const savedUiLayers = loadUiLayerPrefs();
+    const dualMirrors = {
+      pathLayer: "dualPathLayer",
+      trajectoryLayer: "dualTrajectoryLayer",
+      vehicleLayer: "dualVehicleLayer",
+    };
+    const rememberedLayerIds = [
+      "pathLayer",
+      "trajectoryLayer",
+      "vehicleLayer",
+      "perceptionWindowLayer",
+      "simSceneLayer",
+      "mappingPathLayer",
+      "explorationPathsLayer",
+      "explorationTrajectoryLayer",
+      "explorationWaypointLayer",
+      "mappingVehicleLayer",
+    ];
+    for (const id of rememberedLayerIds) {
+      const box = document.getElementById(id);
+      if (!box) continue;
+      box.addEventListener("change", () => {
+        saveUiLayerPref(id, box.checked);
+        const mirrorId = dualMirrors[id];
+        if (mirrorId) {
+          const mirrorBox = document.getElementById(mirrorId);
+          if (mirrorBox && mirrorBox.checked !== box.checked) {
+            mirrorBox.checked = box.checked;
+          }
+        }
+      });
+      if (typeof savedUiLayers[id] === "boolean" && box.checked !== savedUiLayers[id]) {
+        box.checked = savedUiLayers[id];
+        box.dispatchEvent(new Event("change"));
+      }
+    }
+    document.querySelectorAll("input[data-mapping-layer]").forEach((box) => {
+      const key = "mapping:" + box.dataset.mappingLayer;
+      box.addEventListener("change", () => saveUiLayerPref(key, box.checked));
+      if (typeof savedUiLayers[key] === "boolean" && box.checked !== savedUiLayers[key]) {
+        box.checked = savedUiLayers[key];
+        box.dispatchEvent(new Event("change"));
+      }
+    });
+  }
   document.getElementById("navigationPrimary").addEventListener("click", () => {
     const control = state.navigationControl;
     if (control && control.state === "paused") {
