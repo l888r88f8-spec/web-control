@@ -101,12 +101,13 @@ rclcpp::NodeOptions vehicle_options(Vehicle vehicle)
     options.append_parameter_override("diagnostics_chassis_odom_topic", std::string("/ackermann/odom"));
   }
   if (vehicle == Vehicle::dual) {
-    // Keep mapping_* and exploration_* topics subscribed for the unified Mapping/Exploration tab;
-    // blank only legacy root-namespace single-vehicle localization/navigation topics.
+    // Keep mapping_*, exploration_*, and trajectory_topic (/best_trajectory) subscribed for
+    // the unified Mapping/Exploration tab; blank only legacy root-namespace single-vehicle
+    // localization/navigation topics.
     for (const auto * parameter : {"global_map_topic", "local_map_topic", "current_lidar_topic",
         "mapcloud_topic", "mapground_topic", "obstacle_topic", "grid_terrain_topic",
         "gpu_ground_topic", "odom_topic", "path_topics",
-        "trajectory_topic", "probe_trajectory_topic"})
+        "probe_trajectory_topic"})
     {
       options.append_parameter_override(parameter, std::string{});
     }

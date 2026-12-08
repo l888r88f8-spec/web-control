@@ -16,6 +16,16 @@ def generate_launch_description():
     config_file = LaunchConfiguration("config_file")
     start_coordinator = LaunchConfiguration("start_coordinator")
     use_sim_time = LaunchConfiguration("use_sim_time")
+    fastdds_profile = EnvironmentVariable(
+        "FASTRTPS_DEFAULT_PROFILES_FILE",
+        default_value=PathJoinSubstitution(
+            [
+                FindPackageShare("web_control"),
+                "config",
+                "fastdds_shm_profile.xml",
+            ]
+        ),
+    )
 
     return LaunchDescription(
         [
@@ -59,6 +69,7 @@ def generate_launch_description():
                 name="web_control",
                 output="screen",
                 emulate_tty=True,
+                additional_env={"FASTRTPS_DEFAULT_PROFILES_FILE": fastdds_profile},
                 arguments=["--dual"],
                 parameters=[
                     {"use_sim_time": ParameterValue(use_sim_time, value_type=bool)},

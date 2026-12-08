@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>CustomShm</transport_id>
+            <type>SHM</type>
+            <segment_size>16777216</segment_size>
+            <port_queue_capacity>2048</port_queue_capacity>
+        </transport_descriptor>
+        <transport_descriptor>
+            <transport_id>CustomUdp</transport_id>
+            <type>UDPv4</type>
+        </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="default_participant" is_default_profile="true">
+        <rtps>
+            <userTransports>
+                <transport_id>CustomShm</transport_id>
+                <transport_id>CustomUdp</transport_id>
+            </userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+        </rtps>
+    </participant>
+    <data_writer profile_name="default_data_writer" is_default_profile="true">
+        <times>
+            <heartbeatPeriod>
+                <sec>0</sec>
+                <nanosec>50000000</nanosec>
+            </heartbeatPeriod>
+            <nackResponseDelay>
+                <sec>0</sec>
+                <nanosec>5000000</nanosec>
+            </nackResponseDelay>
+            <nackSupressionDuration>
+                <sec>0</sec>
+                <nanosec>0</nanosec>
+            </nackSupressionDuration>
+        </times>
+    </data_writer>
+</profiles>
