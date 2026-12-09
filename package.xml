@@ -6,6 +6,7 @@
   <description>Offline web console for localization and point-to-point navigation.</description>
   <maintainer email="robot@example.com">robot</maintainer>
   <license>BSD</license>
+  <license file="THIRD_PARTY_NOTICES.md">MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
