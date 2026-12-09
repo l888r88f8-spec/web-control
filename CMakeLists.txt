@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.16)
 project(web_control LANGUAGES CXX)
 
 find_package(ament_cmake REQUIRED)
-include(CTest)
 add_subdirectory(native)
 
 set_target_properties(web_control_cpp PROPERTIES OUTPUT_NAME web_control_node)
