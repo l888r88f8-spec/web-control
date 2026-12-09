@@ -62,8 +62,8 @@ web_control:
     mapping_launch_file: "hesai_mapping.launch.py"
     mapping_launch_args: "robot:=diff_drive use_rviz:=false"
     save_map_service: "/pgo/save_map_options"
-    exploration_launch_package: "p2p_move_base"                   # Exploration launch package
-    exploration_launch_file: "p2p_move_base_exploration.launch.py" # Exploration launch file
+    exploration_launch_package: "tare_planner"                    # Exploration launch package
+    exploration_launch_file: "tare_exploration.launch.py"         # Exploration launch file
     exploration_launch_args: "use_rviz:=false"                    # Extra exploration launch args
     recording_root: "/"                                           # Absolute root for rosbag/map directory browsing and saves
     chassis_launch_package: "hunter_base"                         # Chassis launch package

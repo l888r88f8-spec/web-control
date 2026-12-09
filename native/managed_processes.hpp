@@ -34,7 +34,7 @@ struct ManagedProcessConfig
     {"localization", {"lio_sam_hesai", "localization_with_nonground.launch.py", "use_rviz:=false"}},
     {"navigation", {"p2p_move_base", "p2p_move_base_navigation.launch.py", ""}},
     {"mapping", {"lio_sam_hesai", "mapping.launch.py", "use_rviz:=false"}},
-    {"exploration", {"p2p_move_base", "p2p_move_base_exploration.launch.py", "use_rviz:=false"}},
+    {"exploration", {"tare_planner", "tare_exploration.launch.py", "use_rviz:=false"}},
   };
   std::filesystem::path log_directory;
   std::size_t max_lines = 400;

@@ -376,8 +376,8 @@ public:
       navigation_launch.file == "p2p_move_base_navigation.launch.py";
     vehicle_switch_available_ = vehicle_switch_available_ && vehicle_navigation_;
     const auto & exploration_launch = managed_config.launches.at("exploration");
-    vehicle_exploration_ = exploration_launch.package == "p2p_move_base" &&
-      exploration_launch.file == "p2p_move_base_exploration.launch.py" && !mapping_supports_tiled_map_;
+    vehicle_exploration_ = exploration_launch.package == "tare_planner" &&
+      exploration_launch.file == "tare_exploration.launch.py" && !mapping_supports_tiled_map_;
     managed_config.max_lines = static_cast<std::size_t>(
       std::max<std::int64_t>(1, declare_parameter("managed_log_lines", 400)));
     managed_config.log_directory = managed_log_directory(
