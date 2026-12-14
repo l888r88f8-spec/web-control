@@ -1317,7 +1317,9 @@ public:
     cmd->target = body.value("target", std::string{});
     cmd->action = body.value("action", std::string{});
     cmd->map_path = body.value("map_path", map.name.value_or(""));
-    cmd->planner = body.value("planner", std::string("grid"));
+    const std::string default_planner =
+      (cmd->target == "exploration") ? std::string("multilayer") : std::string("grid");
+    cmd->planner = body.value("planner", default_planner);
     cmd->use_sim = use_sim_time_;
     if (cmd->action == "start" || cmd->action == "restart") {
       // Fleet-wide & per-vehicle boundary checks before touching remote process_agent.

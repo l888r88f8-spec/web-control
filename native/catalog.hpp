@@ -84,6 +84,7 @@ public:
 
   MapSelection selection() const;
   std::string navigation_planner() const;
+  std::string exploration_planner() const;
   bool topic_logging_enabled() const;
   bool set_topic_logging_enabled(const nlohmann::json & payload);
   nlohmann::json recording_status() const;

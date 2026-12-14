@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,7 +35,7 @@ struct ManagedProcessConfig
     {"localization", {"lio_sam_hesai", "localization_with_nonground.launch.py", "use_rviz:=false"}},
     {"navigation", {"p2p_move_base", "p2p_move_base_navigation.launch.py", ""}},
     {"mapping", {"lio_sam_hesai", "mapping.launch.py", "use_rviz:=false"}},
-    {"exploration", {"tare_exploration", "tare_exploration.launch.py", "use_rviz:=false"}},
+    {"exploration", {"multilayer_exploration", "multilayer_exploration.launch.py", "use_rviz:=false"}},
   };
   std::filesystem::path log_directory;
   std::size_t max_lines = 400;
@@ -46,6 +47,7 @@ struct ManagedProcessHooks
 {
   std::function<double()> now;
   std::function<ManagedLaunchArguments(const std::string &)> map_arguments;
+  std::function<std::optional<ManagedLaunch>(const std::string &)> launch_override;
   std::function<void(const std::string &)> on_start;
   std::function<void(const std::string &)> on_exit;
   // Supplies the active diagnostic session and persist_error, if owned by the node.

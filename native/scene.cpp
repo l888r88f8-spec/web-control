@@ -207,6 +207,7 @@ Scene::Scene(rclcpp::Node & node, const TfTree & tf)
     false, false, true);
   add_cloud({"mapping", "frontier"}, "exploration_frontier_topic", "/uncovered_frontier_cloud", false);
   add_cloud({"mapping", "terrain"}, "exploration_terrain_topic", "/terrain_map", false);
+  add_cloud({"mapping", "grid_terrain"}, "exploration_grid_terrain_topic", "/grid_global_planner/terrain", true, false, true);
   add_cloud({"mapping", "obstacles"}, "exploration_obstacle_topic", "/local_grid/obstacle_cloud", false);
   add_cloud({"mapping", "gpu_ground"}, "exploration_gpu_ground_topic", "/local_grid/ground_cloud", false);
 
@@ -606,8 +607,8 @@ void Scene::clear(const std::string & target)
         (group == "path" && is_mapping_only_path(layer));
       const bool exploration =
         (group == "mapping" &&
-         (layer == "frontier" || layer == "terrain" || layer == "obstacles" ||
-          layer == "gpu_ground")) ||
+         (layer == "frontier" || layer == "terrain" ||
+          layer == "obstacles" || layer == "gpu_ground")) ||
         (group == "path" &&
          (layer == "exploration_local_path" || layer == "exploration_global_path" ||
           (!trajectory_.empty() && layer == trajectory_)));

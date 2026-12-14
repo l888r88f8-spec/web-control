@@ -15,6 +15,7 @@
 #include <lio_sam_hesai/srv/save_map_options.hpp>
 #endif
 #include <rcl_interfaces/srv/get_parameters.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <atomic>
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include <regex>
 #include <set>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -42,12 +44,107 @@ using namespace std::chrono_literals;
 using GetParameters = rcl_interfaces::srv::GetParameters;
 enum class Vehicle { differential, ackermann, dual, none };
 
+std::string find_offline_grid_builder()
+{
+  try {
+    const fs::path candidate =
+      fs::path(ament_index_cpp::get_package_prefix("grid_global_planner")) /
+      "lib" / "grid_global_planner" / "build_offline_grid_map";
+    std::error_code ec;
+    if (fs::is_regular_file(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0) {
+      return candidate.string();
+    }
+  } catch (const std::exception &) {
+  }
+  return {};
+}
+
+bool run_offline_grid_builder(const std::string & map_dir, std::string * detail)
+{
+  const std::string binary = find_offline_grid_builder();
+  if (binary.empty()) {
+    if (detail) {
+      *detail = "build_offline_grid_map executable not found";
+    }
+    return false;
+  }
+  const fs::path ground_pcd = fs::path(map_dir) / "GroundMap.pcd";
+  std::error_code ec;
+  if (!fs::is_regular_file(ground_pcd, ec)) {
+    if (detail) {
+      *detail = "GroundMap.pcd not found in " + map_dir;
+    }
+    return false;
+  }
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    if (detail) {
+      *detail = "fork failed while launching build_offline_grid_map";
+    }
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDOUT_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+    std::vector<std::string> args = {
+      binary,
+      "--map-dir", map_dir,
+      "--layer-gap", "1.0",
+      "--zero-config-hash",
+    };
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (auto & arg : args) {
+      argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    ::execv(binary.c_str(), argv.data());
+    ::_exit(127);
+  }
+
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      if (detail) {
+        *detail = "waitpid failed for build_offline_grid_map";
+      }
+      return false;
+    }
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (detail) {
+      *detail = "build_offline_grid_map exited with code " +
+        std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+    return false;
+  }
+  const fs::path out_bin = fs::path(map_dir) / "GridMap.bin";
+  if (!fs::is_regular_file(out_bin, ec) || fs::file_size(out_bin, ec) == 0) {
+    if (detail) {
+      *detail = "build_offline_grid_map finished without creating GridMap.bin";
+    }
+    return false;
+  }
+  return true;
+}
+
 template<typename Service>
 void configure_save_map_client(
   rclcpp::Node & node, CatalogConfig & config, const std::string & service,
-  bool supports_tiled_map)
+  bool supports_tiled_map, const std::string & export_grid_map_topic)
 {
   const auto client = node.create_client<Service>(service);
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr export_grid_pub;
+  if (!export_grid_map_topic.empty()) {
+    export_grid_pub = node.create_publisher<std_msgs::msg::String>(
+      export_grid_map_topic, rclcpp::QoS(10).reliable());
+  }
+  const auto logger = node.get_logger();
   config.save_map_available = [client]() {
       const bool ready = client->service_is_ready();
       if (!ready) {
@@ -55,7 +152,7 @@ void configure_save_map_client(
       }
       return ready;
     };
-  config.save_map = [client, supports_tiled_map](
+  config.save_map = [client, supports_tiled_map, export_grid_pub, logger](
     const SaveMapRequest & data, CatalogConfig::SaveMapCompletion done)
     {
       if (!client->service_is_ready()) {
@@ -67,11 +164,90 @@ void configure_save_map_client(
       request->ground_resolution = data.ground_resolution;
       request->save_ground_map = true;
       request->save_tiled_map = supports_tiled_map && data.save_tiled_map;
+      const std::string destination = data.destination;
       client->async_send_request(request,
-        [done = std::move(done)](typename rclcpp::Client<Service>::SharedFuture future) {
+        [done = std::move(done), export_grid_pub, logger, destination](
+          typename rclcpp::Client<Service>::SharedFuture future) {
           try {
             const auto reply = future.get();
-            done(reply->success, reply->message);
+            std::string message = reply->message;
+            if (!reply->success) {
+              done(false, std::move(message));
+              return;
+            }
+
+            const fs::path grid_bin_path = fs::path(destination) / "GridMap.bin";
+            std::error_code ec;
+            const bool existed_before = fs::is_regular_file(grid_bin_path, ec);
+            const auto mtime_before = existed_before ?
+              fs::last_write_time(grid_bin_path, ec) : fs::file_time_type{};
+
+            const bool triggered_online =
+              export_grid_pub && export_grid_pub->get_subscription_count() > 0;
+            if (triggered_online) {
+              std_msgs::msg::String export_msg;
+              export_msg.data = grid_bin_path.string();
+              export_grid_pub->publish(export_msg);
+              RCLCPP_INFO(
+                logger, "Triggered online GridMap export to %s",
+                export_msg.data.c_str());
+            }
+
+            // Wait off the ROS executor thread until GridMap.bin is written on
+            // disk, falling back to offline build_offline_grid_map whenever
+            // grid_global_planner is not running or times out.
+            std::thread(
+              [done, logger, destination, grid_bin_path,
+              existed_before, mtime_before, triggered_online,
+              message = std::move(message)]() mutable {
+                auto append_note = [&](const std::string & note) {
+                    if (!message.empty()) {
+                      message += "; ";
+                    }
+                    message += note;
+                  };
+
+                bool grid_ready = false;
+                if (triggered_online) {
+                  const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(6);
+                  while (std::chrono::steady_clock::now() < deadline) {
+                    std::error_code check_ec;
+                    if (fs::is_regular_file(grid_bin_path, check_ec) &&
+                      fs::file_size(grid_bin_path, check_ec) > 0)
+                    {
+                      const auto mtime_now = fs::last_write_time(grid_bin_path, check_ec);
+                      if (!check_ec && (!existed_before || mtime_now > mtime_before)) {
+                        grid_ready = true;
+                        break;
+                      }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                  }
+                  if (grid_ready) {
+                    append_note("GridMap.bin exported");
+                    done(true, std::move(message));
+                    return;
+                  }
+                  RCLCPP_WARN(
+                    logger,
+                    "Online GridMap.bin export to %s timed out; falling back to offline builder.",
+                    grid_bin_path.c_str());
+                }
+
+                std::string offline_err;
+                if (run_offline_grid_builder(destination, &offline_err)) {
+                  RCLCPP_INFO(
+                    logger, "Built offline GridMap.bin in %s", destination.c_str());
+                  append_note("GridMap.bin built offline");
+                } else {
+                  RCLCPP_WARN(
+                    logger, "GridMap.bin export failed for %s: %s",
+                    destination.c_str(), offline_err.c_str());
+                  append_note("warning: GridMap.bin not exported (" + offline_err + ")");
+                }
+                done(true, std::move(message));
+              }).detach();
           } catch (const std::exception & error) {
             done(false, error.what());
           }
@@ -376,8 +552,12 @@ public:
       navigation_launch.file == "p2p_move_base_navigation.launch.py";
     vehicle_switch_available_ = vehicle_switch_available_ && vehicle_navigation_;
     const auto & exploration_launch = managed_config.launches.at("exploration");
-    vehicle_exploration_ = exploration_launch.package == "tare_exploration" &&
-      exploration_launch.file == "tare_exploration.launch.py" && !mapping_supports_tiled_map_;
+    const bool is_vehicle_exploration_launch =
+      (exploration_launch.package == "multilayer_exploration" &&
+       exploration_launch.file == "multilayer_exploration.launch.py") ||
+      (exploration_launch.package == "tare_exploration" &&
+       exploration_launch.file == "tare_exploration.launch.py");
+    vehicle_exploration_ = is_vehicle_exploration_launch && !mapping_supports_tiled_map_;
     managed_config.max_lines = static_cast<std::size_t>(
       std::max<std::int64_t>(1, declare_parameter("managed_log_lines", 400)));
     managed_config.log_directory = managed_log_directory(
@@ -385,6 +565,8 @@ public:
     const auto save_map_service = declare_parameter<std::string>(
       "save_map_service", mapping_launch.package == "pgo" ?
       "/pgo/save_map_options" : "/lio_sam/save_map_options");
+    const auto export_grid_map_topic = declare_parameter<std::string>(
+      "export_grid_map_topic", "/grid_global_planner/export_grid_map");
     CatalogConfig catalog_config;
     catalog_config.clock = []() {return wall_time();};
     catalog_config.recording_root = declare_parameter<std::string>("recording_root", "/");
@@ -416,11 +598,13 @@ public:
     if (!save_map_service.empty()) {
       if (mapping_launch.package == "pgo" || save_map_service == "/pgo/save_map_options") {
         configure_save_map_client<interface::srv::SaveMapOptions>(
-          *this, catalog_config, save_map_service, mapping_supports_tiled_map_);
+          *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
+          export_grid_map_topic);
       } else {
 #ifdef WEB_CONTROL_HAS_LIO_SAM
         configure_save_map_client<lio_sam_hesai::srv::SaveMapOptions>(
-          *this, catalog_config, save_map_service, mapping_supports_tiled_map_);
+          *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
+          export_grid_map_topic);
 #else
         RCLCPP_WARN(get_logger(), "LIO-SAM map saving is unavailable in this build");
 #endif
@@ -455,6 +639,20 @@ public:
         } else if (target == "localization") {
           robot_.clear_action_status();
         }
+      };
+    const auto exploration_extra_args = exploration_launch.args;
+    hooks.launch_override = [this, exploration_extra_args](const std::string & target)
+      -> std::optional<ManagedLaunch>
+      {
+        if (target != "exploration" || !vehicle_exploration_) {
+          return std::nullopt;
+        }
+        const auto mode = catalog_->exploration_planner();
+        if (mode == "tare") {
+          return ManagedLaunch{"tare_exploration", "tare_exploration.launch.py", exploration_extra_args};
+        }
+        return ManagedLaunch{
+          "multilayer_exploration", "multilayer_exploration.launch.py", exploration_extra_args};
       };
     hooks.diagnostics_session = [this]() {return diagnostics_->session();};
     processes_ = std::make_unique<ManagedProcesses>(std::move(managed_config), std::move(hooks));
@@ -755,6 +953,7 @@ private:
         auto response = scene_.state(false, planner);
         response.update(robot_.status(catalog_->selection().name));
         response["navigation_planner"] = planner;
+        response["exploration_planner"] = catalog_->exploration_planner();
         response["vehicle"] = vehicle_status();
         const auto selected = catalog_->selection().name;
         response["selected_map"] = selected.value_or("");
@@ -776,6 +975,7 @@ private:
         response["active_mapping_robot"] = dual_ ? dual_->active_mapping_robot() : vehicle_name(vehicle_);
         response["exploration"]["running"] = dual_ ? dual_->target_running("exploration") :
           (processes_ && processes_->running("exploration"));
+        response["exploration_planner"] = catalog_->exploration_planner();
         return HttpResponse::json(std::move(response));
       }
       if (path == "/api/tf") {

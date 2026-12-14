@@ -954,6 +954,9 @@ public:
         if (path == "/api/navigation/planner") {
           return CatalogResponse{200, select_planner(payload)};
         }
+        if (path == "/api/exploration/planner") {
+          return CatalogResponse{200, select_exploration_planner(payload)};
+        }
         if (path == "/api/mapping/save_map") {
           return CatalogResponse{200, start_save_map(payload)};
         }
@@ -987,6 +990,11 @@ public:
     } catch (const std::invalid_argument &) {
       return "original";
     }
+  }
+
+  std::string exploration_planner() const
+  {
+    return "multilayer";
   }
 
   bool topic_logging_enabled() const
@@ -1213,6 +1221,31 @@ private:
     saved["ui"] = std::move(ui);
     persist(saved, "unable to save navigation planner");
     auto response = success("navigation planner set to " + value, clock_());
+    response["planner"] = value;
+    return response;
+  }
+
+  json select_exploration_planner(const json & payload)
+  {
+    if (!payload.is_object() || payload.size() != 1 || !payload.contains("planner") ||
+      !payload.at("planner").is_string())
+    {
+      throw std::invalid_argument("exploration planner payload must contain only string planner");
+    }
+    const auto value = payload.at("planner").get<std::string>();
+    if (value != "multilayer" && value != "tare") {
+      throw std::invalid_argument("exploration planner must be multilayer or tare");
+    }
+    std::lock_guard lock(store_mutex_);
+    if (is_managed_running("exploration")) {
+      throw ApiError(409, "请先停止自主探索再切换探索算法");
+    }
+    auto saved = read();
+    auto ui = object_or_empty(field(saved, "ui"));
+    ui["exploration_planner"] = value;
+    saved["ui"] = std::move(ui);
+    persist(saved, "unable to save exploration planner");
+    auto response = success("exploration planner set to " + value, clock_());
     response["planner"] = value;
     return response;
   }
@@ -1489,6 +1522,11 @@ MapSelection Catalog::selection() const
 std::string Catalog::navigation_planner() const
 {
   return implementation_->navigation_planner();
+}
+
+std::string Catalog::exploration_planner() const
+{
+  return implementation_->exploration_planner();
 }
 
 bool Catalog::topic_logging_enabled() const

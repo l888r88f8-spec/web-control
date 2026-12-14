@@ -136,9 +136,10 @@ const LAYERS = {
 
 const MAPPING_LAYERS = {
   global_map: { color: 0x8ea4b8, points3d: [], enabled: true, object: null, lastFetch3d: 0 },
-  ground: { color: 0xd9a441, points3d: [], enabled: true, object: null, lastFetch3d: 0, flatColor: true },
+  ground: { color: 0xd9a441, points3d: [], enabled: false, object: null, lastFetch3d: 0, flatColor: true },
   frontier: { color: 0xff6b00, points3d: [], enabled: true, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
-  obstacles: { color: 0xff0000, points3d: [], enabled: true, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
+  grid_terrain: { color: 0x7ed0ff, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
+  obstacles: { color: 0xff0000, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
   terrain: { color: 0x2dd4bf, points3d: [], enabled: false, object: null, lastFetch3d: 0, opacity: 0.75 },
   gpu_ground: { color: 0x22c55e, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 3, opacity: 0.85, flatColor: true },
 };
@@ -216,7 +217,7 @@ const state = {
   showVehicle: true,
   showMappingPath: true,
   showExplorationPaths: true,
-  showExplorationTrajectory: true,
+  showExplorationTrajectory: false,
   showExplorationWaypoint: true,
   showMappingVehicle: true,
   showPerceptionWindow: true,
@@ -1199,7 +1200,10 @@ function updateMappingLayerObject(name) {
     mappingLayerGroup.remove(layer.object);
     disposeObjectResources(layer.object);
   }
-  layer.object = makePointCloud(layer.points3d, layer.color, layer);
+  layer.object =
+    layer.format === "triangles"
+      ? makeTerrainMesh(layer.points3d, layer.colors, layer.color)
+      : makePointCloud(layer.points3d, layer.color, layer);
   layer.object.visible = layer.enabled;
   mappingLayerGroup.add(layer.object);
   ensureMapRenderLoop();
@@ -4217,9 +4221,13 @@ function updateExplorationDisplay(data) {
 }
 
 function clearExplorationVisuals() {
+  // Preserve already-built grid_terrain so stopping autonomous exploration
+  // allows continuing manual mapping without losing the terrain visualization;
+  // grid_terrain is cleared when mapping itself stops/restarts.
   ["frontier", "obstacles", "terrain", "gpu_ground"].forEach((name) => {
     if (!MAPPING_LAYERS[name]) return;
     MAPPING_LAYERS[name].points3d = [];
+    if (Array.isArray(MAPPING_LAYERS[name].colors)) MAPPING_LAYERS[name].colors = [];
     MAPPING_LAYERS[name].lastFetch3d = 0;
     updateMappingLayerObject(name);
   });
@@ -7211,7 +7219,11 @@ async function startManagedTarget(target) {
       if (target === "mapping") {
         clearMappingSceneState();
       }
-      const response = await postJson("/api/coop/process", { robot, target, action: "start" });
+      const payload = { robot, target, action: "start" };
+      if (target === "exploration") {
+        payload.planner = "multilayer";
+      }
+      const response = await postJson("/api/coop/process", payload);
       setManagedActionStatus(`${robot} ${response.message || "已启动"}`);
       pollState();
       return true;
@@ -7479,12 +7491,15 @@ function attachEvents() {
     syncCloudStream();
     void refreshController.tick();
   });
-  document.getElementById("explorationTrajectoryLayer").addEventListener("change", (event) => {
-    state.showExplorationTrajectory = event.target.checked;
-    updateMappingExplorationPaths();
-    syncCloudStream();
-    void refreshController.tick();
-  });
+  const explorationTrajectoryBox = document.getElementById("explorationTrajectoryLayer");
+  if (explorationTrajectoryBox) {
+    explorationTrajectoryBox.addEventListener("change", (event) => {
+      state.showExplorationTrajectory = event.target.checked;
+      updateMappingExplorationPaths();
+      syncCloudStream();
+      void refreshController.tick();
+    });
+  }
   document.getElementById("explorationWaypointLayer").addEventListener("change", (event) => {
     state.showExplorationWaypoint = event.target.checked;
     updateExplorationWaypoint();
@@ -7529,7 +7544,6 @@ function attachEvents() {
       "simSceneLayer",
       "mappingPathLayer",
       "explorationPathsLayer",
-      "explorationTrajectoryLayer",
       "explorationWaypointLayer",
       "mappingVehicleLayer",
     ];

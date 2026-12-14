@@ -632,7 +632,10 @@
                 <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
                 <button id="openSaveMap" type="button" disabled>保存地图</button>
               </div>
-              <p class="mapping-operation-status"><span>探索</span><span id="explorationStatus" role="status" aria-live="polite">未启动</span></p>
+              <p class="mapping-operation-status">
+                <span>探索</span>
+                <span id="explorationStatus" role="status" aria-live="polite">未启动</span>
+              </p>
               <p id="saveMapStatus" class="result" role="status" aria-live="polite">启动建图后可保存地图。</p>
               <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
             </div>
@@ -642,14 +645,10 @@
             <summary>地图图层</summary>
             <div class="mapping-disclosure-body layer-grid">
               <label><input type="checkbox" data-mapping-layer="global_map" checked> 全局点云</label>
-              <label><input type="checkbox" data-mapping-layer="ground" checked> 全局地面</label>
+              <label><input type="checkbox" data-mapping-layer="grid_terrain" checked> 多层地形网格</label>
               <label><input type="checkbox" data-mapping-layer="frontier" checked> 探索边界</label>
-              <label><input type="checkbox" data-mapping-layer="obstacles" checked> 探索障碍点</label>
-              <label><input type="checkbox" data-mapping-layer="terrain"> 地形图</label>
-              <label><input type="checkbox" data-mapping-layer="gpu_ground"> 局部地面</label>
               <label><input type="checkbox" id="mappingPathLayer" checked> 建图轨迹</label>
               <label><input type="checkbox" id="explorationPathsLayer" checked> 探索路径</label>
-              <label><input type="checkbox" id="explorationTrajectoryLayer" checked> 预测轨迹</label>
               <label><input type="checkbox" id="explorationWaypointLayer" checked> 探索航点</label>
               <label><input type="checkbox" id="mappingVehicleLayer" checked> 车辆位姿</label>
             </div>

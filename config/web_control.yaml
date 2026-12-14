@@ -21,8 +21,9 @@ web_control:
     mapping_ground_topic: "/pgo/ground_map"                        # 保存后发布地面地图预览
     mapping_path_topic: "/pgo/map_path"                            # 回环修正后的关键帧轨迹
     mapping_odom_topic: "/pgo/map_odom"                            # 地图坐标系中的实时位姿
-    exploration_frontier_topic: "/uncovered_frontier_cloud"          # TARE uncovered frontier cloud
-    exploration_terrain_topic: "/terrain_map"                        # Terrain analysis traversability cloud
+    exploration_frontier_topic: "/uncovered_frontier_cloud"          # Exploration uncovered frontier cloud
+    exploration_terrain_topic: "/terrain_map"                        # TARE terrain analysis traversability cloud
+    exploration_grid_terrain_topic: "/grid_global_planner/terrain"   # Unified multilayer exploration online terrain mesh (MarkerArray)
     exploration_obstacle_topic: "/local_grid/obstacle_cloud"         # Live exploration obstacle cloud (CUDA/CPU unified)
     exploration_gpu_ground_topic: "/local_grid/ground_cloud"         # Live local grid ground debug cloud
     exploration_local_path_topic: "/local_path"                      # TARE local exploration path
@@ -62,8 +63,9 @@ web_control:
     mapping_launch_file: "hesai_mapping.launch.py"
     mapping_launch_args: "robot:=diff_drive use_rviz:=false"
     save_map_service: "/pgo/save_map_options"
-    exploration_launch_package: "tare_exploration"                # Exploration launch package
-    exploration_launch_file: "tare_exploration.launch.py"         # Exploration launch file
+    export_grid_map_topic: "/grid_global_planner/export_grid_map"
+    exploration_launch_package: "multilayer_exploration"          # Exploration launch package (multilayer_exploration | tare_exploration)
+    exploration_launch_file: "multilayer_exploration.launch.py"   # Exploration launch file
     exploration_launch_args: "use_rviz:=false"                    # Extra exploration launch args
     recording_root: "/"                                           # Absolute root for rosbag/map directory browsing and saves
     chassis_launch_package: "hunter_base"                         # Chassis launch package

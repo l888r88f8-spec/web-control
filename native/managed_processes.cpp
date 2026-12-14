@@ -946,7 +946,13 @@ Json ManagedProcesses::start(const std::string & name)
     impl_->hooks.map_arguments && (name == "localization" || name == "navigation" ||
       name == "mapping" || name == "exploration") ?
     impl_->hooks.map_arguments(name) : ManagedLaunchArguments{};
-  const auto command = launch_command(impl_->config.launches.at(name), arguments);
+  auto launch_spec = impl_->config.launches.at(name);
+  if (impl_->hooks.launch_override) {
+    if (auto overridden = impl_->hooks.launch_override(name)) {
+      launch_spec = std::move(*overridden);
+    }
+  }
+  const auto command = launch_command(launch_spec, arguments);
   Json persist_error;
   {
     const std::lock_guard lock(target.mutex);
