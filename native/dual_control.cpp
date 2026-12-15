@@ -544,7 +544,7 @@ public:
           {"source", "live:" + vehicle.name},
         };
         auto payload = std::make_shared<std::string>(
-          cloud_response(metadata, mesh.positions, &mesh.colors));
+          terrain_cloud_response(metadata, mesh.positions, mesh.colors));
         std::lock_guard<std::mutex> lock(state_mutex_);
         vehicle.grid_terrain_wcb1 = std::move(payload);
         ++vehicle.grid_terrain_revision;

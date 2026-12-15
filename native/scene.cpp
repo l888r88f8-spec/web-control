@@ -778,9 +778,13 @@ HttpResponse Scene::cloud(const Key & key, bool binary, bool project_2d)
   const auto content_type = binary ? "application/octet-stream" : "application/json; charset=utf-8";
   const auto encode = [&]() {
       if (binary) {
-        header["format"] = triangles ? "triangles" : "points";
+        if (triangles) {
+          return std::make_shared<const std::string>(
+            terrain_cloud_response(header, points, frame->colors));
+        }
+        header["format"] = "points";
         return std::make_shared<const std::string>(
-          cloud_response(header, points, triangles ? &frame->colors : nullptr));
+          cloud_response(header, points, nullptr));
       }
       if (triangles && !project_2d) {
         header["points"] = points;

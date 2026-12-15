@@ -515,6 +515,49 @@ async function getCloudLayer(url) {
   );
   const count = Number(header.count) || 0;
   const offset = 8 + headerLength;
+  if (header.format === "cells") {
+    const origin = Array.isArray(header.origin) ? header.origin : [0, 0, 0];
+    const ox = Number(origin[0]) || 0;
+    const oy = Number(origin[1]) || 0;
+    const oz = Number(origin[2]) || 0;
+    const res = Number(header.resolution) || 0.2;
+    const zScale = Number(header.z_scale) || 0.001;
+    if (buffer.byteLength < offset + count * 16) {
+      throw new Error("compact terrain cells payload is truncated");
+    }
+    const positions = new Float32Array(count * 18);
+    const colors = new Float32Array(count * 18);
+    const inv255 = 1 / 255;
+    for (let i = 0; i < count; i += 1) {
+      const pOff = offset + i * 16;
+      const ix = view.getInt16(pOff + 0, true);
+      const iy = view.getInt16(pOff + 2, true);
+      const z0 = oz + view.getInt16(pOff + 4, true) * zScale;
+      const z1 = oz + view.getInt16(pOff + 6, true) * zScale;
+      const z2 = oz + view.getInt16(pOff + 8, true) * zScale;
+      const z3 = oz + view.getInt16(pOff + 10, true) * zScale;
+      const r = view.getUint8(pOff + 12) * inv255;
+      const g = view.getUint8(pOff + 13) * inv255;
+      const b = view.getUint8(pOff + 14) * inv255;
+      const x0 = ox + ix * res;
+      const y0 = oy + iy * res;
+      const x1 = x0 + res;
+      const y1 = y0 + res;
+      const out = i * 18;
+      positions[out + 0] = x0;  positions[out + 1] = y0;  positions[out + 2] = z0;
+      positions[out + 3] = x1;  positions[out + 4] = y0;  positions[out + 5] = z1;
+      positions[out + 6] = x1;  positions[out + 7] = y1;  positions[out + 8] = z2;
+      positions[out + 9] = x0;  positions[out + 10] = y0; positions[out + 11] = z0;
+      positions[out + 12] = x1; positions[out + 13] = y1; positions[out + 14] = z2;
+      positions[out + 15] = x0; positions[out + 16] = y1; positions[out + 17] = z3;
+      for (let v = 0; v < 18; v += 3) {
+        colors[out + v + 0] = r;
+        colors[out + v + 1] = g;
+        colors[out + v + 2] = b;
+      }
+    }
+    return { ...header, format: "triangles", count: count * 6, points: positions, colors };
+  }
   const positions = new Float32Array(
     buffer.slice(offset, offset + count * 12),
   );
