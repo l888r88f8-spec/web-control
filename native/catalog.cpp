@@ -243,6 +243,19 @@ bool optional_artifact(const fs::path & child, const fs::path & resolved_child, 
   }
 }
 
+fs::path optional_artifact_path(
+  const fs::path & child, const fs::path & resolved_child, const char * filename)
+{
+  try {
+    const auto path = resolve_inside(child / filename, resolved_child, filename);
+    if (readable_file(path)) {
+      return path;
+    }
+  } catch (const std::invalid_argument &) {
+  }
+  return {};
+}
+
 void validate_tile(const YAML::Node & tile, const fs::path & root)
 {
   if (!tile.IsMap()) {
@@ -354,7 +367,7 @@ MapEntry describe_map(const fs::path & root, const std::string & name)
   MapEntry entry;
   entry.name = name;
   entry.global_map_path = required_artifact(child, resolved, "GlobalMap.pcd");
-  entry.ground_map_path = required_artifact(child, resolved, "GroundMap.pcd");
+  entry.ground_map_path = optional_artifact_path(child, resolved, "GroundMap.pcd");
   entry.has_scan_context = optional_artifact(child, resolved, "sc_db.bin");
   find_tiled(entry, child, resolved);
   return entry;

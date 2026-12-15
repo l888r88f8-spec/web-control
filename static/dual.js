@@ -547,6 +547,7 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       if (data?.points && data.points.length >= 9) {
         gridTerrainMesh = makeTerrain(data.points, data.colors, 0x38bdf8);
         gridTerrainMesh.position.y = 0.015;
+        gridTerrainMesh.userData.pickOffsetY = 0.015;
         gridTerrainMesh.visible = showGridTerrain;
         root.add(gridTerrainMesh);
       }
@@ -748,7 +749,11 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       const row = document.createElement("li");
       row.className = "coop-draft-row";
       const tag = text("span", `草稿 M${target.task_id}`, "coop-item-id");
-      const coords = text("span", `(${target.x.toFixed(1)}, ${target.y.toFixed(1)})`, "coop-item-coord");
+      const coords = text(
+        "span",
+        `(${target.x.toFixed(1)}, ${target.y.toFixed(1)}, ${(Number.isFinite(target.z) ? target.z : 0).toFixed(2)})`,
+        "coop-item-coord",
+      );
       const assignment = document.createElement("select");
       assignment.className = "coop-mini-select";
       assignment.setAttribute("aria-label", `M${target.task_id} 车辆偏好`);
@@ -1331,9 +1336,22 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     setFocus,
     get mission() { return latest.mission; },
     get mapObject() { return pointCloud; },
+    get gridTerrainObject() { return gridTerrainMesh; },
     get groundObject() {
+      if (gridTerrainMesh) return gridTerrainMesh;
+      if (groundCloud) return groundCloud;
       if (showSimScene && simScene?.floorMeshes?.length) return simScene.floorMeshes[0];
-      return groundCloud || pointCloud;
+      return pointCloud;
+    },
+    get pickTiers() {
+      const tiers = [];
+      if (gridTerrainMesh) tiers.push([gridTerrainMesh]);
+      const secondary = [];
+      if (groundCloud) secondary.push(groundCloud);
+      if (showSimScene && simScene?.floorMeshes?.length) secondary.push(...simScene.floorMeshes);
+      if (secondary.length) tiers.push(secondary);
+      if (pointCloud) tiers.push([pointCloud]);
+      return tiers;
     },
     frameAll() { frameCloudObject(pointCloud || groundCloud || (showSimScene ? simScene?.group : null)); },
     push(pose) {

@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "cloud_response.hpp"
 #include "diagnostics.hpp"
 #include "dual_control.hpp"
 #include "managed_processes.hpp"
@@ -499,6 +500,35 @@ HttpResponse mujoco_scene_response(const MapSelection & selection)
     {"transform", std::move(transform)}});
 }
 
+HttpResponse offline_grid_terrain_response(const MapSelection & selection)
+{
+  if (selection.entry && !selection.entry->global_map_path.empty()) {
+    const auto mesh_path = selection.entry->global_map_path.parent_path() / "GridMapMesh.wcb1";
+    std::error_code ec;
+    if (fs::is_regular_file(mesh_path, ec)) {
+      std::ifstream in(mesh_path, std::ios::binary);
+      if (in) {
+        auto buffer = std::make_shared<std::string>(
+          std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (buffer->size() >= 8 && buffer->compare(0, 4, "WCB1") == 0) {
+          return HttpResponse::bytes(std::move(buffer), "application/octet-stream");
+        }
+      }
+    }
+  }
+  const json empty_meta = {
+    {"layer", "grid_terrain"},
+    {"format", "triangles"},
+    {"frame_id", "map"},
+    {"count", 0},
+    {"available", false},
+  };
+  static const std::vector<float> empty_vec;
+  auto empty_payload = std::make_shared<std::string>(
+    cloud_response(empty_meta, empty_vec, &empty_vec));
+  return HttpResponse::bytes(std::move(empty_payload), "application/octet-stream");
+}
+
 std::int64_t integer_query(const Query & query, const std::string & key, std::int64_t fallback)
 {
   const auto & value = query_value(query, key);
@@ -947,6 +977,9 @@ private:
       }
       if (path == "/api/map/mujoco_scene") {
         return mujoco_scene_response(catalog_->selection());
+      }
+      if (path == "/api/map/grid_terrain") {
+        return offline_grid_terrain_response(catalog_->selection());
       }
       if (path == "/api/state") {
         const auto planner = catalog_->navigation_planner();

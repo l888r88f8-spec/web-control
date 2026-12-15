@@ -275,6 +275,7 @@ const mappingWaypointGroup = new THREE.Group();
 const mappingVehicleGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
 const singleSimSceneGroup = new THREE.Group();
+const singleOfflineGridGroup = new THREE.Group();
 const dualView = createDualView({
   post: postJson, get: getJson, getCloud: getCloudLayer, toThree: rosToThree,
   makeCloud: makePointCloud, makeTerrain: makeTerrainMesh, marker: updateMarkerSlot,
@@ -300,6 +301,7 @@ scene.add(
   mappingVehicleGroup,
   perceptionWindowGroup,
   singleSimSceneGroup,
+  singleOfflineGridGroup,
   dualView.root,
 );
 
@@ -320,6 +322,71 @@ let singleSimSceneSource = "";
 let singleSimSceneFailedFor = "";
 let singleSimScenePending = false;
 let showSingleSimScene = true;
+
+let singleOfflineGridTerrain = null;
+let singleOfflineGridSource = "";
+let singleOfflineGridFailedFor = "";
+let singleOfflineGridPending = false;
+
+function hasLiveSingleGridTerrain() {
+  return Boolean(LAYERS.grid_terrain?.object && LAYERS.grid_terrain?.points3d?.length >= 9);
+}
+
+function activeSingleGridTerrainObject() {
+  if (hasLiveSingleGridTerrain()) return LAYERS.grid_terrain.object;
+  return singleOfflineGridTerrain;
+}
+
+function clearSingleOfflineGridTerrain() {
+  if (singleOfflineGridTerrain) {
+    singleOfflineGridGroup.remove(singleOfflineGridTerrain);
+    disposeObjectResources(singleOfflineGridTerrain);
+    singleOfflineGridTerrain = null;
+  }
+}
+
+function applySingleOfflineGridVisibility() {
+  const isDual = state.vehicle?.active === "dual";
+  singleOfflineGridGroup.visible =
+    state.view === "3d" &&
+    !isDual &&
+    Boolean(LAYERS.grid_terrain?.enabled) &&
+    Boolean(singleOfflineGridTerrain) &&
+    !hasLiveSingleGridTerrain();
+}
+
+function refreshSingleOfflineGridTerrain(selectedMap) {
+  const requested = selectedMap || "";
+  if (
+    singleOfflineGridPending ||
+    singleOfflineGridSource === requested ||
+    singleOfflineGridFailedFor === requested
+  ) {
+    return;
+  }
+  if (!requested) {
+    clearSingleOfflineGridTerrain();
+    singleOfflineGridSource = "";
+    applySingleOfflineGridVisibility();
+    return;
+  }
+  singleOfflineGridPending = true;
+  getCloudLayer("/api/map/grid_terrain").then((data) => {
+    clearSingleOfflineGridTerrain();
+    if (data?.points && data.points.length >= 9) {
+      singleOfflineGridTerrain = makeTerrainMesh(data.points, data.colors, LAYERS.grid_terrain.color);
+      singleOfflineGridGroup.add(singleOfflineGridTerrain);
+    }
+    singleOfflineGridSource = requested;
+    singleOfflineGridFailedFor = "";
+    applySingleOfflineGridVisibility();
+    ensureMapRenderLoop();
+  }).catch(() => {
+    singleOfflineGridFailedFor = requested;
+  }).finally(() => {
+    singleOfflineGridPending = false;
+  });
+}
 
 function clearSingleSimScene() {
   if (singleSimScene) {
@@ -888,59 +955,75 @@ function groundIntersection(event, height = 0) {
   return raycaster.ray.intersectPlane(groundPlane, hit) ? hit : null;
 }
 
-// Goal picking must use every rendered ground surface, not just the point
-// cloud: the grid planner's terrain layer is a triangle mesh.  Raycasting both
-// enabled objects and keeping the nearest hit means a click works whether the
-// operator is looking at the ground map, the grid terrain, or both.
-function goalSurfaceIntersection(event) {
-  setMapPickRay(event);
-  const objects = [];
-  for (const name of ["mapground", "grid_terrain"]) {
-    const layer = LAYERS[name];
-    if (layer && layer.enabled && layer.object) objects.push(layer.object);
-  }
-  if (showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
-    objects.push(...singleSimScene.floorMeshes);
-  }
-  if (!objects.length) return null;
-  const hits = raycaster.intersectObjects(objects, false);
-  return hits.length ? hits[0].point : null;
-}
-
-function initialPoseSurfaceIntersection(event) {
-  setMapPickRay(event);
-  const candidates = [
-    ["mapground", "grid_terrain"],
-    ["global_map", "mapcloud"],
-  ];
-  for (const layers of candidates) {
-    const objects = layers.map((name) => LAYERS[name])
-      .filter((layer) => layer?.enabled && layer.object)
-      .map((layer) => layer.object);
-    if (layers[0] === "mapground" && showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
-      objects.push(...singleSimScene.floorMeshes);
-    }
-    const [hit] = raycaster.intersectObjects(objects, false);
-    if (!hit) continue;
-    if (!hit.object.isPoints || hit.index === undefined) return hit.point;
+function raycastPickPoint(objects, recursive = false) {
+  if (!objects || !objects.length) return null;
+  const hits = raycaster.intersectObjects(objects, recursive);
+  if (!hits.length) return null;
+  const hit = hits[0];
+  if (hit.object.isPoints && hit.index !== undefined) {
     const point = new THREE.Vector3().fromBufferAttribute(
       hit.object.geometry.getAttribute("position"), hit.index);
     return hit.object.localToWorld(point);
   }
-  return null;
+  const result = hit.point.clone();
+  const offsetY = Number(hit.object.userData?.pickOffsetY);
+  if (Number.isFinite(offsetY) && offsetY !== 0) {
+    result.y -= offsetY;
+  }
+  return result;
+}
+
+// Unified 3D picking prefers the continuous 3D grid terrain mesh (live topic or
+// offline GridMapMesh.wcb1) so picked (x, y, z) matches the planner's terrain
+// surface across slopes and multi-level decks, falling back to ground cloud and
+// simulation floor planes only when no grid terrain is hit.
+function goalSurfaceIntersection(event) {
+  setMapPickRay(event);
+  const gridObj = activeSingleGridTerrainObject();
+  if (gridObj) {
+    const gridHit = raycastPickPoint([gridObj], false);
+    if (gridHit) return gridHit;
+  }
+  const fallbackObjects = [];
+  if (LAYERS.mapground?.enabled && LAYERS.mapground.object) {
+    fallbackObjects.push(LAYERS.mapground.object);
+  }
+  if (showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
+    fallbackObjects.push(...singleSimScene.floorMeshes);
+  }
+  return raycastPickPoint(fallbackObjects, false);
+}
+
+function initialPoseSurfaceIntersection(event) {
+  setMapPickRay(event);
+  const gridObj = activeSingleGridTerrainObject();
+  if (gridObj) {
+    const gridHit = raycastPickPoint([gridObj], false);
+    if (gridHit) return gridHit;
+  }
+  const fallbackPrimary = [];
+  if (LAYERS.mapground?.enabled && LAYERS.mapground.object) {
+    fallbackPrimary.push(LAYERS.mapground.object);
+  }
+  if (showSingleSimScene && singleSimSceneGroup.visible && singleSimScene?.floorMeshes?.length) {
+    fallbackPrimary.push(...singleSimScene.floorMeshes);
+  }
+  const primaryHit = raycastPickPoint(fallbackPrimary, false);
+  if (primaryHit) return primaryHit;
+  const fallbackClouds = ["global_map", "mapcloud"]
+    .map((name) => LAYERS[name])
+    .filter((layer) => layer?.enabled && layer.object)
+    .map((layer) => layer.object);
+  return raycastPickPoint(fallbackClouds, false);
 }
 
 function selectionIntersection(event) {
   if (state.vehicle?.active === "dual") {
     setMapPickRay(event);
-    const pickTarget = dualView.groundObject || dualView.mapObject;
-    if (pickTarget) {
-      const [hit] = raycaster.intersectObject(pickTarget, true);
-      if (hit) {
-        if (!hit.object.isPoints || hit.index === undefined) return hit.point;
-        return hit.object.localToWorld(new THREE.Vector3().fromBufferAttribute(
-          hit.object.geometry.getAttribute("position"), hit.index));
-      }
+    const tiers = dualView.pickTiers || [];
+    for (const objects of tiers) {
+      const hit = raycastPickPoint(objects, true);
+      if (hit) return hit;
     }
     return groundIntersection(event, 0);
   }
@@ -1191,6 +1274,9 @@ function updateLayerObject(name) {
       : makePointCloud(layer.points3d, layer.color, layer);
   layer.object.visible = layer.enabled;
   layerGroup.add(layer.object);
+  if (name === "grid_terrain") {
+    applySingleOfflineGridVisibility();
+  }
   ensureMapRenderLoop();
 }
 
@@ -4076,7 +4162,7 @@ function updateDockConfirm() {
   const targetName = isDual ? (dualView.focus === "ackermann" ? "[阿克曼] " : "[差速] ") : "";
   const verb = state.mode === "initial" ? "重定位" : "目标点";
   if (labelEl && state.selection) {
-    labelEl.textContent = `${targetName}${verb} (${fmt(state.selection.x)}, ${fmt(state.selection.y)})`;
+    labelEl.textContent = `${targetName}${verb} (${fmt(state.selection.x)}, ${fmt(state.selection.y)}, ${fmt(state.selection.z)})`;
   }
 }
 
@@ -4087,6 +4173,7 @@ function updateStatus(data) {
   if (isDual) {
     layerGroup.visible = pathGroup.visible = vehicleGroup.visible = false;
     singleSimSceneGroup.visible = false;
+    singleOfflineGridGroup.visible = false;
     const focus = dualView.focus;
     dualView.update(data, state.view === "3d", state);
     syncUnifiedMappingTargets(data);
@@ -4098,8 +4185,10 @@ function updateStatus(data) {
     return;
   }
   applySingleSimSceneVisibility();
+  applySingleOfflineGridVisibility();
   if (state.view === "3d") {
     refreshSingleSimScene(data.selected_map || "");
+    refreshSingleOfflineGridTerrain(data.selected_map || "");
   }
   updateDockControls();
   // Pose is applied only from the SSE snapshot/event.  A slower /api/state poll
@@ -6605,6 +6694,7 @@ function applySavedLayerPreferences(saved) {
     LAYERS[name].enabled = saved[name];
     if (LAYERS[name].object) LAYERS[name].object.visible = saved[name];
   });
+  applySingleOfflineGridVisibility();
   ensureMapRenderLoop();
   syncCloudStream();
   void refreshController.tick();
@@ -7036,6 +7126,7 @@ function setTab(tab) {
   markerGroup.visible = tab === "3d";
   vehicleGroup.visible = tab === "3d" && !dual;
   applySingleSimSceneVisibility();
+  applySingleOfflineGridVisibility();
   mappingLayerGroup.visible = tab === "mapping";
   mappingPathGroup.visible = tab === "mapping";
   mappingExplorationPathGroup.visible = tab === "mapping";
@@ -7433,6 +7524,9 @@ function attachEvents() {
       layerPreferencesDirty = true;
       LAYERS[input.dataset.layer].enabled = input.checked;
       if (LAYERS[input.dataset.layer].object) LAYERS[input.dataset.layer].object.visible = input.checked;
+      if (input.dataset.layer === "grid_terrain") {
+        applySingleOfflineGridVisibility();
+      }
       ensureMapRenderLoop();
       syncCloudStream();
       void refreshController.tick();
