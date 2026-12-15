@@ -26,6 +26,19 @@ def generate_launch_description():
             ]
         ),
     )
+    cyclonedds_uri = EnvironmentVariable(
+        "CYCLONEDDS_URI",
+        default_value=[
+            "file://",
+            PathJoinSubstitution(
+                [
+                    FindPackageShare("web_control"),
+                    "config",
+                    "cyclonedds.xml",
+                ]
+            ),
+        ],
+    )
 
     return LaunchDescription(
         [
@@ -69,7 +82,10 @@ def generate_launch_description():
                 name="web_control",
                 output="screen",
                 emulate_tty=True,
-                additional_env={"FASTRTPS_DEFAULT_PROFILES_FILE": fastdds_profile},
+                additional_env={
+                    "FASTRTPS_DEFAULT_PROFILES_FILE": fastdds_profile,
+                    "CYCLONEDDS_URI": cyclonedds_uri,
+                },
                 arguments=["--dual"],
                 parameters=[
                     {"use_sim_time": ParameterValue(use_sim_time, value_type=bool)},
