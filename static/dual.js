@@ -1327,6 +1327,59 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       btn.disabled = !available;
     }
 
+    const faultModeNames = {
+      none: "透传待命",
+      lidar_drop: "雷达断流",
+      lidar_noise: "点云噪声",
+      gradual_drift: "定位漂移",
+      low_cost_mask: "低配屏蔽",
+      weak_network: "跨车弱网",
+    };
+    for (const robotName of ["diff_drive", "ackermann"]) {
+      const row = panel.querySelector(`[data-fault-status="${robotName}"]`);
+      const badge = row?.querySelector("[data-fault-badge]");
+      if (!badge) continue;
+      const fi = data.vehicles?.[robotName]?.fault_injector;
+      if (!fi?.online || !fi.status) {
+        badge.textContent = "未启动";
+        badge.className = "coop-badge";
+        continue;
+      }
+      const st = fi.status;
+      if (st.active) {
+        const modeLabel = faultModeNames[st.fault_mode] || st.fault_mode || "已注入";
+        const extra = [];
+        if (st.fault_mode === "gradual_drift" && Number.isFinite(st.drift_xy_m)) {
+          extra.push(`${st.drift_xy_m.toFixed(2)}m`);
+        } else if (st.lidar_dropped_frames > 0) {
+          extra.push(`丢${st.lidar_dropped_frames}帧`);
+        }
+        if (st.comms_degrade_enabled && st.fault_mode !== "weak_network") {
+          extra.push("+弱网");
+        }
+        badge.textContent = extra.length ? `${modeLabel} (${extra.join(" ")})` : modeLabel;
+        badge.className = "coop-badge is-warn";
+      } else {
+        badge.textContent = "透传待命";
+        badge.className = "coop-badge is-ok";
+      }
+    }
+    const selectedFaultRobot = document.getElementById("coopFaultRobot")?.value || "diff_drive";
+    const selectedFaultOnline = Boolean(data.vehicles?.[selectedFaultRobot]?.fault_injector?.online);
+    const faultApplyBtn = document.getElementById("coopFaultApply");
+    const faultStopBtn = document.getElementById("coopFaultStop");
+    const faultResetBtn = document.getElementById("coopFaultReset");
+    const faultHint = document.getElementById("coopFaultHint");
+    if (faultApplyBtn) faultApplyBtn.disabled = !selectedFaultOnline;
+    if (faultStopBtn) faultStopBtn.disabled = !selectedFaultOnline;
+    if (faultResetBtn) faultResetBtn.disabled = !selectedFaultOnline;
+    if (faultHint) {
+      faultHint.hidden = selectedFaultOnline;
+      if (!selectedFaultOnline) {
+        faultHint.textContent = `${names[selectedFaultRobot] || selectedFaultRobot} 未运行 fault_injector；启动 coop_vehicle.launch.py 时传 enable_fault_injector:=true 即可启用。`;
+      }
+    }
+
     updateHudBar(data);
   }
 
@@ -1508,6 +1561,76 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
           void performed(() => post("/api/coop/mission", { action: "takeover", robot }));
         });
       }
+
+      const syncFaultModeInputs = () => {
+        const mode = document.getElementById("coopFaultMode")?.value || "lidar_drop";
+        const overlay = Boolean(document.getElementById("coopFaultCommsOverlay")?.checked);
+        for (const box of panel.querySelectorAll("[data-fault-params]")) {
+          const boxMode = box.dataset.faultParams;
+          box.hidden = boxMode !== mode && !(boxMode === "weak_network" && overlay && mode !== "weak_network");
+        }
+        const overlayWrap = document.getElementById("coopFaultCommsOverlayWrap");
+        if (overlayWrap) overlayWrap.hidden = mode === "weak_network";
+        const fullMask = document.getElementById("coopFaultFullMask");
+        const partialFov = document.getElementById("coopFaultPartialFov");
+        if (partialFov && fullMask) partialFov.hidden = fullMask.checked;
+      };
+      const numVal = (id, fallback) => {
+        const v = Number(document.getElementById(id)?.value);
+        return Number.isFinite(v) ? v : fallback;
+      };
+      document.getElementById("coopFaultMode")?.addEventListener("change", syncFaultModeInputs);
+      document.getElementById("coopFaultFullMask")?.addEventListener("change", syncFaultModeInputs);
+      document.getElementById("coopFaultCommsOverlay")?.addEventListener("change", syncFaultModeInputs);
+      document.getElementById("coopFaultRobot")?.addEventListener("change", () => render(latest));
+      syncFaultModeInputs();
+
+      document.getElementById("coopFaultApply")?.addEventListener("click", () => {
+        const robot = document.getElementById("coopFaultRobot")?.value || "diff_drive";
+        const mode = document.getElementById("coopFaultMode")?.value || "lidar_drop";
+        const commsOverlay = mode === "weak_network" ||
+          Boolean(document.getElementById("coopFaultCommsOverlay")?.checked);
+        const params = {};
+        if (mode === "lidar_drop") {
+          params.lidar_drop_rate = numVal("coopFaultDropRate", 1.0);
+        } else if (mode === "lidar_noise") {
+          params.lidar_noise_stddev_m = numVal("coopFaultNoiseStd", 0.35);
+          params.lidar_outlier_ratio = numVal("coopFaultOutlierRatio", 0.05);
+        } else if (mode === "gradual_drift") {
+          params.drift_rate_x_mps = numVal("coopFaultDriftX", 0.08);
+          params.drift_rate_yaw_rps = numVal("coopFaultDriftYaw", 0.03);
+        } else if (mode === "low_cost_mask") {
+          const full = Boolean(document.getElementById("coopFaultFullMask")?.checked);
+          params.low_cost_full_mask = full;
+          if (!full) {
+            params.low_cost_max_range_m = numVal("coopFaultMaxRange", 3.5);
+            params.low_cost_fov_deg = numVal("coopFaultFovDeg", 70.0);
+          }
+        }
+        if (commsOverlay) {
+          params.comms_drop_rate = numVal("coopFaultCommsDrop", 0.30);
+          params.comms_latency_ms = numVal("coopFaultCommsLat", 200.0);
+          params.comms_jitter_ms = numVal("coopFaultCommsJitter", 60.0);
+        }
+        void performed(() => post("/api/coop/fault_injector", {
+          robot,
+          action: "apply",
+          fault_mode: mode,
+          active: true,
+          comms_degrade_enabled: commsOverlay,
+          params,
+        }));
+      });
+
+      document.getElementById("coopFaultStop")?.addEventListener("click", () => {
+        const robot = document.getElementById("coopFaultRobot")?.value || "diff_drive";
+        void performed(() => post("/api/coop/fault_injector", { robot, action: "stop" }));
+      });
+
+      document.getElementById("coopFaultReset")?.addEventListener("click", () => {
+        const robot = document.getElementById("coopFaultRobot")?.value || "diff_drive";
+        void performed(() => post("/api/coop/fault_injector", { robot, action: "reset" }));
+      });
 
       document.getElementById("coopTemplateSave")?.addEventListener("click", () => {
         const sourceTasks = drafts.length ? drafts :

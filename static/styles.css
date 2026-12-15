@@ -2064,6 +2064,80 @@ button.stop-log:disabled:hover,
   padding-top: 7px;
 }
 
+.coop-fault-body {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.coop-fault-status-list {
+  display: grid;
+  gap: 4px;
+}
+
+.coop-fault-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.coop-fault-grid,
+.coop-fault-params {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.coop-fault-params[hidden],
+.coop-fault-grid[hidden] {
+  display: none;
+}
+
+.coop-fault-grid label,
+.coop-fault-params label {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.coop-fault-grid select,
+.coop-fault-params input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+  color: var(--text);
+  font-size: 12px;
+}
+
+.coop-fault-check {
+  grid-column: 1 / -1;
+  display: flex !important;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px !important;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+
+.coop-fault-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+
+.coop-fault-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 .coop-vehicles {
   display: grid;
   gap: 10px;

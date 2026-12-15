@@ -5775,7 +5775,7 @@ const JOYSTICK_SEND_INTERVAL_MS = 100;
 const JOYSTICK_DEADZONE = 0.08;
 const STICK_ROLES = ["throttle", "steering"];
 const TELEOP_ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
-const KEYBOARD_THROTTLE = 0.5;
+const KEYBOARD_THROTTLE = 1.0;
 
 const teleop = {
   clientId: viewerSessionId(),

@@ -387,6 +387,70 @@
                   <button class="coop-btn is-warn" type="button" data-coop-takeover="ackermann">接管阿克曼车</button>
                 </div>
               </details>
+              <details class="coop-drill-box coop-fault-box">
+                <summary>🧪 故障与受限注入</summary>
+                <div class="coop-fault-body">
+                  <div class="coop-fault-status-list">
+                    <div class="coop-fault-status-row" data-fault-status="diff_drive">
+                      <span>差速车</span>
+                      <span class="coop-badge" data-fault-badge>未启动</span>
+                    </div>
+                    <div class="coop-fault-status-row" data-fault-status="ackermann">
+                      <span>阿克曼</span>
+                      <span class="coop-badge" data-fault-badge>未启动</span>
+                    </div>
+                  </div>
+                  <div class="coop-fault-grid">
+                    <label>目标车
+                      <select id="coopFaultRobot" aria-label="故障注入目标车辆">
+                        <option value="diff_drive">差速车</option>
+                        <option value="ackermann">阿克曼车</option>
+                      </select>
+                    </label>
+                    <label>模式
+                      <select id="coopFaultMode" aria-label="故障注入模式">
+                        <option value="lidar_drop">雷达断流</option>
+                        <option value="lidar_noise">点云大噪声</option>
+                        <option value="gradual_drift">定位渐变漂移</option>
+                        <option value="low_cost_mask">低配无雷达/窄视场</option>
+                        <option value="weak_network">跨车弱网丢包/时延</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="coop-fault-params" data-fault-params="lidar_drop">
+                    <label>丢帧率 <input id="coopFaultDropRate" type="number" min="0" max="1" step="0.1" value="1.0"></label>
+                  </div>
+                  <div class="coop-fault-params" data-fault-params="lidar_noise" hidden>
+                    <label>噪声 σ(m) <input id="coopFaultNoiseStd" type="number" min="0" max="3" step="0.05" value="0.35"></label>
+                    <label>离群比 <input id="coopFaultOutlierRatio" type="number" min="0" max="1" step="0.02" value="0.05"></label>
+                  </div>
+                  <div class="coop-fault-params" data-fault-params="gradual_drift" hidden>
+                    <label>X 漂移(m/s) <input id="coopFaultDriftX" type="number" min="-1" max="1" step="0.02" value="0.08"></label>
+                    <label>航向(rad/s) <input id="coopFaultDriftYaw" type="number" min="-0.5" max="0.5" step="0.01" value="0.03"></label>
+                  </div>
+                  <div class="coop-fault-params" data-fault-params="low_cost_mask" hidden>
+                    <label class="coop-fault-check"><input id="coopFaultFullMask" type="checkbox" checked> 完全屏蔽雷达（无雷达从车）</label>
+                    <div id="coopFaultPartialFov" class="coop-fault-grid" hidden>
+                      <label>距限(m) <input id="coopFaultMaxRange" type="number" min="0.5" max="20" step="0.5" value="3.5"></label>
+                      <label>视场(°) <input id="coopFaultFovDeg" type="number" min="10" max="360" step="5" value="70"></label>
+                    </div>
+                  </div>
+                  <div class="coop-fault-params" data-fault-params="weak_network" hidden>
+                    <label>丢包率 <input id="coopFaultCommsDrop" type="number" min="0" max="1" step="0.05" value="0.30"></label>
+                    <label>时延(ms) <input id="coopFaultCommsLat" type="number" min="0" max="2000" step="25" value="200"></label>
+                    <label>抖动(ms) <input id="coopFaultCommsJitter" type="number" min="0" max="500" step="10" value="60"></label>
+                  </div>
+                  <label id="coopFaultCommsOverlayWrap" class="coop-fault-check">
+                    <input id="coopFaultCommsOverlay" type="checkbox"> 同时叠加弱网丢包/时延
+                  </label>
+                  <div class="coop-fault-actions">
+                    <button id="coopFaultApply" class="coop-btn is-warn" type="button">注入故障</button>
+                    <button id="coopFaultStop" class="coop-btn is-good" type="button">恢复正常</button>
+                    <button id="coopFaultReset" class="coop-mini-btn" type="button">复位</button>
+                  </div>
+                  <p id="coopFaultHint" class="coop-fault-hint" hidden></p>
+                </div>
+              </details>
             </div>
           </div>
 

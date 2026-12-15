@@ -33,7 +33,9 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "cloud_response.hpp"
@@ -66,6 +68,7 @@ using rcl_interfaces::srv::SetParametersAtomically;
 using sensor_msgs::msg::PointCloud2;
 using sensor_msgs::msg::PointField;
 using std_srvs::srv::SetBool;
+using std_srvs::srv::Trigger;
 
 HttpResponse reply(bool ok, const std::string & message, int status)
 {
@@ -241,9 +244,13 @@ struct Vehicle
   rclcpp::Client<ProcessControl>::SharedPtr agent;
   rclcpp::Client<GetProcessLogs>::SharedPtr logs;
   rclcpp::Client<SetBool>::SharedPtr authorize;
+  rclcpp::Client<SetParametersAtomically>::SharedPtr fault_set;
+  rclcpp::Client<Trigger>::SharedPtr fault_reset;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
   ProcessStatus processes;
   Clock::time_point process_received{};
+  json fault_status = nullptr;
+  Clock::time_point fault_status_received{};
   MotionState motion;
   Clock::time_point motion_received{};
   Clock::time_point motion_report_received{};
@@ -400,7 +407,23 @@ public:
     vehicle.agent = node_.create_client<ProcessControl>(prefix + "/process_agent/control");
     vehicle.logs = node_.create_client<GetProcessLogs>(prefix + "/process_agent/get_logs");
     vehicle.authorize = node_.create_client<SetBool>(prefix + "/coop/manual_navigation");
+    vehicle.fault_set = node_.create_client<SetParametersAtomically>(
+      prefix + "/fault_injector/set_parameters_atomically");
+    vehicle.fault_reset = node_.create_client<Trigger>(prefix + "/coop/fault_injector/reset");
     auto & subscriptions = vehicle.subscriptions;
+    subscriptions.push_back(node_.create_subscription<std_msgs::msg::String>(
+      prefix + "/coop/fault_injector/status", rclcpp::QoS(1).transient_local(),
+      [this, &vehicle](const std_msgs::msg::String & msg) {
+        try {
+          auto parsed = json::parse(msg.data);
+          if (parsed.is_object()) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            vehicle.fault_status = std::move(parsed);
+            vehicle.fault_status_received = Clock::now();
+          }
+        } catch (const json::exception &) {
+        }
+      }));
     subscriptions.push_back(node_.create_subscription<ProcessStatus>(
       prefix + "/process_agent/status", rclcpp::QoS(1).transient_local(),
       [this, &vehicle](const ProcessStatus & msg) {
@@ -791,6 +814,15 @@ public:
       if (now - vehicle.motion_received <= 500ms) {
         data["locked"] = vehicle.motion.locked;
         data["stopped"] = vehicle.motion.stopped;
+      }
+      {
+        const bool fault_online =
+          vehicle.fault_status_received != Clock::time_point{} &&
+          now - vehicle.fault_status_received <= 3s &&
+          vehicle.fault_status.is_object();
+        data["fault_injector"] = fault_online ?
+          json{{"online", true}, {"status", vehicle.fault_status}} :
+          json{{"online", false}, {"status", nullptr}};
       }
       data["path"] = vehicle.path.values;
       for (const auto & entry : std::array<std::pair<std::string, const Track *>, 2>{
@@ -1560,9 +1592,98 @@ public:
     return HttpResponse::json(std::move(response->body), response->status);
   }
 
+  HttpResponse fault_injector_request(const HttpRequest & request)
+  {
+    if (request.method != "POST") {
+      return reply(false, "method not allowed", 405);
+    }
+    if (!request.body.is_object()) {
+      return reply(false, "request must be a JSON object", 400);
+    }
+    auto * vehicle = find(request.body.value("robot", std::string{}));
+    if (!vehicle) {
+      return reply(false, "请选择 diff_drive 或 ackermann", 400);
+    }
+    const auto action = request.body.value("action", std::string{"apply"});
+    const std::string label = vehicle->name == "ackermann" ? "阿克曼车" : "差速车";
+
+    if (action == "reset") {
+      auto req = std::make_shared<Trigger::Request>();
+      const auto res = call<Trigger>(vehicle->fault_reset, req);
+      if (!res) {
+        return reply(false, label + " 未启动 fault_injector 节点", 503);
+      }
+      return reply(res->success, res->success ? (label + " 故障注入器已复位") : res->message,
+        res->success ? 200 : 409);
+    }
+
+    auto set_req = std::make_shared<SetParametersAtomically::Request>();
+    auto push_param = [&set_req](const rclcpp::Parameter & p) {
+        set_req->parameters.push_back(p.to_parameter_msg());
+      };
+
+    if (action == "stop") {
+      push_param(rclcpp::Parameter("active", false));
+      push_param(rclcpp::Parameter("fault_mode", std::string{"none"}));
+      push_param(rclcpp::Parameter("comms_degrade_enabled", false));
+    } else if (action == "apply") {
+      const auto mode = request.body.value("fault_mode", std::string{"none"});
+      const bool active = request.body.value("active", true);
+      const bool comms_degrade = request.body.value("comms_degrade_enabled", false);
+      push_param(rclcpp::Parameter("fault_mode", mode));
+      push_param(rclcpp::Parameter("comms_degrade_enabled", comms_degrade));
+
+      if (request.body.contains("params") && request.body["params"].is_object()) {
+        static const std::array<const char *, 19> kDoubleParams = {
+          "lidar_drop_rate", "lidar_noise_stddev_m", "lidar_outlier_ratio",
+          "lidar_outlier_range_m", "low_cost_max_range_m", "low_cost_fov_deg",
+          "drift_rate_x_mps", "drift_rate_y_mps", "drift_rate_z_mps",
+          "drift_rate_yaw_rps", "drift_max_xy_m", "drift_max_yaw_rad",
+          "comms_drop_rate", "comms_burst_loss_prob", "comms_burst_duration_sec",
+          "comms_latency_ms", "comms_jitter_ms", "trigger_after_sec", "duration_sec"
+        };
+        static const std::array<const char *, 2> kBoolParams = {
+          "low_cost_full_mask", "low_cost_publish_empty"
+        };
+        const auto & p = request.body["params"];
+        for (const char * key : kDoubleParams) {
+          if (p.contains(key) && p[key].is_number()) {
+            const double val = p[key].get<double>();
+            if (!std::isfinite(val)) {
+              return reply(false, std::string("无效数值参数: ") + key, 400);
+            }
+            push_param(rclcpp::Parameter(key, val));
+          }
+        }
+        for (const char * key : kBoolParams) {
+          if (p.contains(key) && p[key].is_boolean()) {
+            push_param(rclcpp::Parameter(key, p[key].get<bool>()));
+          }
+        }
+      }
+      push_param(rclcpp::Parameter("active", active));
+    } else {
+      return reply(false, "未知操作: " + action, 400);
+    }
+
+    const auto res = call<SetParametersAtomically>(vehicle->fault_set, set_req);
+    if (!res) {
+      return reply(false, label + " 未启动 fault_injector 节点", 503);
+    }
+    if (!res->result.successful) {
+      return reply(false, label + " 参数被拒绝: " + res->result.reason, 400);
+    }
+    return reply(true, action == "stop" ?
+      (label + " 已恢复正常（透传）") :
+      (label + " 已应用故障注入配置"), 200);
+  }
+
   std::optional<HttpResponse> route(const HttpRequest & request, const MapSelection & map)
   {
     const auto & path = request.path;
+    if (path == "/api/coop/fault_injector") {
+      return fault_injector_request(request);
+    }
     if (path == "/api/coop/map" && request.method == "GET") {
       return map_request(map);
     }
