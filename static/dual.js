@@ -117,10 +117,13 @@ function shortPlannerReason(code, detail) {
   return detail || code || "未就绪";
 }
 
-function describeVehicleStartup(v) {
+function describeVehicleStartup(v, stoppingSet = null) {
   const agentOnline = Boolean(v?.agent_online);
   const locRunning = Boolean(v?.processes?.localization?.running);
   const navRunning = Boolean(v?.processes?.navigation?.running);
+  const stoppingLoc = Boolean(stoppingSet?.has("localization"));
+  const stoppingNav = Boolean(stoppingSet?.has("navigation"));
+  const isStopping = stoppingLoc || stoppingNav;
   const locDiag = v?.localization_diag || null;
   const pr = v?.planner_readiness || {};
   const backend = (pr.planner || v?.processes?.navigation?.planner) === "original" ? "原全局" : "Grid";
@@ -130,12 +133,15 @@ function describeVehicleStartup(v) {
     : { label: "代理离线", tone: "bad" };
 
   let loc;
-  if (v?.online || locDiag?.ok) {
+  if (stoppingLoc) {
+    loc = { label: "定位停止中", tone: "warn" };
+  } else if (v?.online || locDiag?.ok) {
     loc = { label: "定位正常", tone: "good" };
   } else if (locDiag?.message) {
     const msg = locDiag.message;
     if (/Set an initial pose/i.test(msg)) loc = { label: "待设初值", tone: "warn" };
     else if (/Registering the manual initial pose/i.test(msg)) loc = { label: "配准初值…", tone: "warn" };
+    else if (/Auto-relocalizing/i.test(msg)) loc = { label: "自动重定位…", tone: "warn" };
     else if (/Waiting for synchronized lidar/i.test(msg)) loc = { label: "待雷达数据", tone: "warn" };
     else if (/Waiting for base-to-lidar TF/i.test(msg)) loc = { label: "待雷达TF", tone: "warn" };
     else if (/registration failed/i.test(msg)) loc = { label: "配准失败", tone: "bad" };
@@ -147,7 +153,9 @@ function describeVehicleStartup(v) {
   }
 
   let nav;
-  if (pr.status === "ready") {
+  if (stoppingNav) {
+    nav = { label: "导航停止中", tone: "warn" };
+  } else if (pr.status === "ready") {
     nav = { label: `${backend}就绪`, tone: "good" };
   } else if (pr.status === "not_ready") {
     const code = pr.code || "";
@@ -171,10 +179,13 @@ function describeVehicleStartup(v) {
     nav = { label: "导航未启", tone: "idle" };
   }
 
-  const ready = loc.tone === "good" && nav.tone === "good";
+  const ready = !isStopping && loc.tone === "good" && nav.tone === "good";
   let overallLabel;
   let overallTone;
-  if (ready) {
+  if (isStopping) {
+    overallLabel = "停止中";
+    overallTone = "warn";
+  } else if (ready) {
     overallLabel = "可导航";
     overallTone = "good";
   } else if (!agentOnline && loc.tone === "idle" && nav.tone === "idle") {
@@ -186,6 +197,12 @@ function describeVehicleStartup(v) {
   } else if (loc.tone === "idle" && nav.tone === "idle") {
     overallLabel = "未启动";
     overallTone = "idle";
+  } else if (loc.tone === "good" && nav.tone === "idle") {
+    overallLabel = "仅定位";
+    overallTone = "idle";
+  } else if (loc.tone === "idle" && nav.tone === "good") {
+    overallLabel = "缺定位";
+    overallTone = "warn";
   } else {
     overallLabel = "启动中";
     overallTone = "warn";
@@ -193,19 +210,19 @@ function describeVehicleStartup(v) {
 
   let note = "";
   let noteTone = "warn";
-  if (pr.status === "not_ready" && (pr.code || pr.detail)) {
+  if (!isStopping && pr.status === "not_ready" && (pr.code || pr.detail)) {
     note = `${backend}：${shortPlannerReason(pr.code, pr.detail)}`;
     noteTone = nav.tone === "bad" ? "bad" : "warn";
-  } else if (pr.status === "timeout") {
+  } else if (!isStopping && pr.status === "timeout") {
     const sec = Number.isFinite(pr.age_sec) ? `${pr.age_sec.toFixed(0)}s` : "";
     note = `${backend} 状态超时${sec ? `（${sec}）` : ""}`;
     noteTone = "bad";
-  } else if (v?.planner_result?.status === "failure") {
+  } else if (!isStopping && v?.planner_result?.status === "failure") {
     note = `上次规划失败：${shortPlannerReason(v.planner_result.code, v.planner_result.detail)}`;
     noteTone = "bad";
   }
 
-  return { agent, loc, nav, ready, overallLabel, overallTone, note, noteTone };
+  return { agent, loc, nav, ready, isStopping, overallLabel, overallTone, note, noteTone };
 }
 
 function text(tag, value, className = "") {
@@ -805,12 +822,52 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     return result;
   }
 
+  const stoppingTargets = new Map();
+
+  function markStopping(robot, targetList) {
+    let set = stoppingTargets.get(robot);
+    if (!set) {
+      set = new Set();
+      stoppingTargets.set(robot, set);
+    }
+    for (const t of targetList) set.add(t);
+    if (latest && Object.keys(latest).length) updatePanel(latest);
+  }
+
+  function clearStopping(robot, targetList) {
+    const set = stoppingTargets.get(robot);
+    if (!set) return;
+    for (const t of targetList) set.delete(t);
+    if (!set.size) stoppingTargets.delete(robot);
+    if (latest && Object.keys(latest).length) updatePanel(latest);
+  }
+
+  function applyLocalStopSnapshot(robot, target) {
+    const v = latest?.vehicles?.[robot];
+    if (!v) return;
+    if (v.processes?.[target]) {
+      v.processes[target].running = false;
+      v.processes[target].pid = 0;
+    }
+    if (target === "navigation") {
+      v.planner_readiness = { ready: false, status: "stopped", planner: "", code: "", detail: "", age_sec: null };
+      v.planner_result = null;
+    } else if (target === "localization") {
+      v.online = false;
+      v.localization_diag = null;
+    }
+  }
+
   async function process(robot, target, action) {
     const payload = { robot, target, action };
     if (action === "start" || action === "restart") {
       payload.planner = document.getElementById("coopPlannerSelect")?.value || "grid";
     }
-    return post("/api/coop/process", payload);
+    const result = await post("/api/coop/process", payload);
+    if (action === "stop") {
+      applyLocalStopSnapshot(robot, target);
+    }
+    return result;
   }
 
   async function both(action) {
@@ -820,14 +877,25 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     if (!onlineRobots.length) {
       throw new Error("当前没有在线车端代理");
     }
+    if (action === "stop") {
+      for (const [robot] of onlineRobots) {
+        markStopping(robot, order);
+      }
+    }
     const failures = [];
     for (const [robot, caption] of onlineRobots) {
-      for (const target of order) {
-        try {
-          await process(robot, target, action);
-        } catch (error) {
-          failures.push(`${caption} ${targets[target]} ${error.message}`);
-          if (action === "start") break;
+      try {
+        for (const target of order) {
+          try {
+            await process(robot, target, action);
+          } catch (error) {
+            failures.push(`${caption} ${targets[target]} ${error.message}`);
+            if (action === "start") break;
+          }
+        }
+      } finally {
+        if (action === "stop") {
+          clearStopping(robot, order);
         }
       }
     }
@@ -868,7 +936,19 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     const toggleBtn = button("启动", null, "coop-mini-btn");
     toggleBtn.addEventListener("click", () => {
       const running = toggleBtn.dataset.running === "1";
-      void performed(() => process(name, target, running ? "stop" : "start"));
+      const act = running ? "stop" : "start";
+      void performed(async () => {
+        if (act === "stop" && (target === "localization" || target === "navigation")) {
+          markStopping(name, [target]);
+        }
+        try {
+          return await process(name, target, act);
+        } finally {
+          if (act === "stop" && (target === "localization" || target === "navigation")) {
+            clearStopping(name, [target]);
+          }
+        }
+      });
     });
     const logBtn = button("日志", () => void performed(() => fetchLogs(name, target)), "coop-mini-btn");
     btns.append(toggleBtn, logBtn);
@@ -1022,7 +1102,7 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
       const statusEl = row.querySelector("[data-mini-status]");
       const poseEl = details.querySelector("[data-mini-pose]");
       const metaEl = details.querySelector("[data-mini-meta]");
-      const startup = describeVehicleStartup(v);
+      const startup = describeVehicleStartup(v, stoppingTargets.get(name));
       row.title = startup.note ? `${names[name]}：${startup.note}` : `聚焦${names[name]}`;
       if (statusEl) {
         const task = v.active_task_id ? `执行 M${v.active_task_id}` : (v.role && roles[v.role]) || "待命";
@@ -1173,7 +1253,7 @@ export function createDualView({ post, get, getCloud, toThree, makeCloud, makeTe
     for (const [name, caption] of Object.entries(names)) {
       const value = data.vehicles?.[name] || {};
       const refs = ensureVehicleCard(name, caption);
-      const startup = describeVehicleStartup(value);
+      const startup = describeVehicleStartup(value, stoppingTargets.get(name));
       refs.card.classList.toggle("is-online", Boolean(value.online));
       refs.statusBadge.textContent = startup.overallLabel;
       refs.statusBadge.dataset.tone = startup.overallTone;

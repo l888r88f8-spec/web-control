@@ -263,6 +263,8 @@ struct Vehicle
   Clock::time_point external_obstacles_received{};
   PlannerHeartbeat planner;
   LocalizationDiag localization_diag;
+  Clock::time_point nav_stopped_at{};
+  Clock::time_point loc_stopped_at{};
   bool time_synced = false;
   Track path, trajectory, probe;
   std::shared_ptr<const std::string> grid_terrain_wcb1;
@@ -745,9 +747,21 @@ public:
           data["processes"][entry.target] = process(entry);
         }
       }
+      const bool agent_online = data["agent_online"] == true;
+      const bool loc_running = vehicle_target_running(vehicle, "localization", now);
+      const bool nav_running = vehicle_target_running(vehicle, "navigation", now);
+      const bool loc_recently_stopped = !loc_running &&
+        vehicle.loc_stopped_at != Clock::time_point{} &&
+        now - vehicle.loc_stopped_at <= 4s &&
+        vehicle.localization_diag.received <= vehicle.loc_stopped_at;
+      const bool nav_recently_stopped = !nav_running &&
+        vehicle.nav_stopped_at != Clock::time_point{} &&
+        now - vehicle.nav_stopped_at <= 4s &&
+        vehicle.planner.received <= vehicle.nav_stopped_at;
+      if (loc_recently_stopped) {
+        data["online"] = false;
+      }
       {
-        const bool agent_online = data["agent_online"] == true;
-        const bool nav_running = vehicle_target_running(vehicle, "navigation", now);
         std::string active_planner;
         if (agent_online) {
           for (const auto & entry : vehicle.processes.targets) {
@@ -760,10 +774,19 @@ public:
         const bool has_heartbeat = vehicle.planner.received != Clock::time_point{};
         const double age_sec = has_heartbeat ?
           std::chrono::duration<double>(now - vehicle.planner.received).count() : 0.0;
-        const bool heartbeat_fresh = has_heartbeat && age_sec <= 3.0;
+        const bool heartbeat_fresh = !nav_recently_stopped && has_heartbeat && age_sec <= 3.0;
         const std::string planner_name = !vehicle.planner.backend.empty() ?
           vehicle.planner.backend : active_planner;
-        if (heartbeat_fresh) {
+        if (nav_recently_stopped) {
+          data["planner_readiness"] = {
+            {"ready", false},
+            {"status", "stopped"},
+            {"planner", active_planner},
+            {"code", ""},
+            {"detail", ""},
+            {"age_sec", nullptr}};
+          data["planner_result"] = nullptr;
+        } else if (heartbeat_fresh) {
           data["planner_readiness"] = {
             {"ready", vehicle.planner.ready},
             {"status", vehicle.planner.ready ? "ready" : "not_ready"},
@@ -801,7 +824,8 @@ public:
           data["planner_result"] = nullptr;
         }
       }
-      if (vehicle.localization_diag.received != Clock::time_point{} &&
+      if (!loc_recently_stopped &&
+        vehicle.localization_diag.received != Clock::time_point{} &&
         now - vehicle.localization_diag.received <= 4s)
       {
         data["localization_diag"] = {
@@ -1398,12 +1422,36 @@ public:
     if (!result) {
       return reply(false, "process agent unavailable", 503);
     }
-    if (result->ok && cmd->target == "navigation" && cmd->action != "start") {
-      if (cmd->action == "stop") {
+    if (result->ok) {
+      {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        vehicle->clear_tracks();
+        const auto now = Clock::now();
+        for (auto & entry : vehicle->processes.targets) {
+          if (entry.target == cmd->target) {
+            entry = result->state;
+            break;
+          }
+        }
+        if (cmd->target == "navigation") {
+          if (cmd->action == "stop") {
+            vehicle->clear_tracks();
+            vehicle->planner = PlannerHeartbeat{};
+            vehicle->nav_stopped_at = now;
+          } else {
+            vehicle->nav_stopped_at = Clock::time_point{};
+          }
+        } else if (cmd->target == "localization") {
+          if (cmd->action == "stop") {
+            vehicle->localization_diag = LocalizationDiag{};
+            vehicle->loc_stopped_at = now;
+          } else {
+            vehicle->loc_stopped_at = Clock::time_point{};
+          }
+        }
       }
-      vehicle->robot->navigation_stopped();
+      if (cmd->target == "navigation" && cmd->action != "start") {
+        vehicle->robot->navigation_stopped();
+      }
     }
     return HttpResponse::json({{"ok", result->ok}, {"message", result->message},
         {"state", process(result->state)}}, result->ok ? 200 : 409);
