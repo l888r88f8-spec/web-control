@@ -15,6 +15,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     config_file = LaunchConfiguration("config_file")
     start_coordinator = LaunchConfiguration("start_coordinator")
+    enable_fault_injector = LaunchConfiguration("enable_fault_injector")
     use_sim_time = LaunchConfiguration("use_sim_time")
     fastdds_profile = EnvironmentVariable(
         "FASTRTPS_DEFAULT_PROFILES_FILE",
@@ -55,6 +56,12 @@ def generate_launch_description():
                 description="Start the cooperative mission coordinator and peer obstacle bridge.",
             ),
             DeclareLaunchArgument(
+                "enable_fault_injector",
+                default_value="true",
+                choices=["true", "false"],
+                description="Route peer_obstacle_bridge outputs through vehicle fault_injector nodes.",
+            ),
+            DeclareLaunchArgument(
                 "config_file",
                 default_value=PathJoinSubstitution(
                     [
@@ -73,7 +80,10 @@ def generate_launch_description():
                         "coop_coordinator.launch.py",
                     ]),
                 ),
-                launch_arguments={"use_sim_time": use_sim_time}.items(),
+                launch_arguments={
+                    "use_sim_time": use_sim_time,
+                    "enable_fault_injector": enable_fault_injector,
+                }.items(),
                 condition=IfCondition(start_coordinator),
             ),
             Node(

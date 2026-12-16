@@ -307,13 +307,15 @@ public:
     {
       throw std::runtime_error("could not set the Web clock from the cooperative launch setting");
     }
-    const std::array<std::tuple<const char *, const char *, bool>, 6> nodes{{
+    const std::array<std::tuple<const char *, const char *, bool>, 8> nodes{{
       {"/coop_mission_coordinator", "", false},
       {"/peer_obstacle_bridge", "", true},
       {"/diff_drive/motion_guard", "diff_drive", false},
       {"/diff_drive/process_agent", "diff_drive", false},
+      {"/diff_drive/fault_injector", "diff_drive", true},
       {"/ackermann/motion_guard", "ackermann", false},
       {"/ackermann/process_agent", "ackermann", false},
+      {"/ackermann/fault_injector", "ackermann", true},
     }};
     for (const auto & [name, robot, optional] : nodes) {
       const std::string path(name);
