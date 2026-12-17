@@ -2211,8 +2211,14 @@ function updatePerceptionWindow() {
 // --- End perception window overlay
 
 function pathPointToThree(point) {
-  const z = point.length > 2 && Number.isFinite(point[2]) ? point[2] : 0;
-  return rosToThree(point[0], point[1], z + 0.08);
+  if (Array.isArray(point)) {
+    const z = point.length > 2 && Number.isFinite(point[2]) ? point[2] : 0;
+    return rosToThree(point[0], point[1], z + 0.08);
+  }
+  const x = Number(point?.x);
+  const y = Number(point?.y);
+  const z = Number.isFinite(Number(point?.z)) ? Number(point.z) : 0;
+  return rosToThree(x, y, z + 0.08);
 }
 
 function updatePaths() {
