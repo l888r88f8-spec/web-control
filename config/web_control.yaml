@@ -22,7 +22,8 @@ web_control:
     mapping_odom_topic: "/diff_drive/pgo/map_odom"                            # 差速车建图位姿（双车位姿由 DualControl TF 提供）
     exploration_frontier_topic: "/diff_drive/uncovered_frontier_cloud"        # Exploration uncovered frontier cloud
     exploration_terrain_topic: "/diff_drive/terrain_map"                      # TARE terrain analysis traversability cloud
-    exploration_grid_terrain_topic: "/diff_drive/grid_global_planner/terrain" # Unified multilayer exploration online terrain mesh (MarkerArray)
+    exploration_grid_terrain_topic: "/diff_drive/grid_global_planner/terrain" # Diff-drive (8 deg) online terrain mesh
+    exploration_grid_terrain_ackermann_topic: "/ackermann/grid_global_planner/terrain" # Ackermann (30 deg) online terrain mesh
     exploration_obstacle_topic: "/diff_drive/local_grid/obstacle_cloud"       # Live exploration obstacle cloud (CUDA/CPU unified)
     exploration_gpu_ground_topic: "/diff_drive/local_grid/ground_cloud"       # Live local grid ground debug cloud
     exploration_local_path_topic: "/diff_drive/local_path"                    # TARE local exploration path

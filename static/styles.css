@@ -1820,20 +1820,28 @@ button.stop-log:disabled:hover,
   padding: 6px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: rgba(15, 23, 42, 0.35);
+  background: var(--panel-2);
 }
 
 .coop-map-name {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 700;
   min-width: 56px;
 }
 
 .coop-map-name.is-diff {
-  color: #76beca;
+  color: #0e7490;
 }
 
 .coop-map-name.is-ack {
+  color: #b45309;
+}
+
+:root[data-theme="dark"] .coop-map-name.is-diff {
+  color: #76beca;
+}
+
+:root[data-theme="dark"] .coop-map-name.is-ack {
   color: #e7ac68;
 }
 
@@ -1844,6 +1852,12 @@ button.stop-log:disabled:hover,
 }
 
 .coop-map-row-actions button.is-running {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(220, 38, 38, 0.65);
+  color: #b91c1c;
+}
+
+:root[data-theme="dark"] .coop-map-row-actions button.is-running {
   background: rgba(239, 68, 68, 0.22);
   border-color: rgba(239, 68, 68, 0.65);
   color: #fecaca;

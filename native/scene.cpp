@@ -207,7 +207,8 @@ Scene::Scene(rclcpp::Node & node, const TfTree & tf)
     true, false, true);
   add_cloud({"mapping", "frontier"}, "exploration_frontier_topic", "/uncovered_frontier_cloud", false);
   add_cloud({"mapping", "terrain"}, "exploration_terrain_topic", "/terrain_map", false);
-  add_cloud({"mapping", "grid_terrain"}, "exploration_grid_terrain_topic", "/grid_global_planner/terrain", true, false, true);
+  add_cloud({"mapping", "grid_terrain"}, "exploration_grid_terrain_topic", "/diff_drive/grid_global_planner/terrain", true, false, true);
+  add_cloud({"mapping", "grid_terrain_ackermann"}, "exploration_grid_terrain_ackermann_topic", "/ackermann/grid_global_planner/terrain", true, false, true);
   add_cloud({"mapping", "obstacles"}, "exploration_obstacle_topic", "/local_grid/obstacle_cloud", false);
   add_cloud({"mapping", "gpu_ground"}, "exploration_gpu_ground_topic", "/local_grid/ground_cloud", false);
 
@@ -429,7 +430,7 @@ rclcpp::SubscriptionBase::SharedPtr Scene::subscribe_cloud(const Key & key, cons
   } else {
     qos.best_effort().durability_volatile();
   }
-  if (key.second == "grid_terrain") {
+  if (key.second == "grid_terrain" || key.second == "grid_terrain_ackermann") {
     return node_.create_subscription<visualization_msgs::msg::MarkerArray>(
       resource.topic, qos, [this, key](visualization_msgs::msg::MarkerArray::ConstSharedPtr message) {
         receive_cloud(key, std::move(message));
@@ -620,7 +621,7 @@ void Scene::clear(const std::string & target)
         (layer == "global_map" || layer == "current_lidar");
       const bool navigation = nav_path || (group == "nav" &&
         (layer == "mapcloud" || layer == "mapground" || layer == "obstacles" ||
-        layer == "grid_terrain" || layer == "gpu_ground"));
+        layer == "grid_terrain" || layer == "grid_terrain_ackermann" || layer == "gpu_ground"));
       const bool nav = group == "nav" || nav_path || nav_pose;
       const bool clear_frame = (target == "mapping" && mapping) ||
         (target == "exploration" && exploration) ||

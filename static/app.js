@@ -131,6 +131,7 @@ const LAYERS = {
   // Grid planner terrain is a triangle mesh with per-vertex colours from the
   // latched MarkerArray, not a height-coloured point cloud.
   grid_terrain: { color: 0x7ed0ff, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
+  grid_terrain_ackermann: { color: 0xe7ac68, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
   gpu_ground: { color: 0x22c55e, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 3, opacity: 0.85, flatColor: true },
 };
 
@@ -139,6 +140,7 @@ const MAPPING_LAYERS = {
   ground: { color: 0xd9a441, points3d: [], enabled: false, object: null, lastFetch3d: 0, flatColor: true },
   frontier: { color: 0xff6b00, points3d: [], enabled: true, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
   grid_terrain: { color: 0x7ed0ff, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
+  grid_terrain_ackermann: { color: 0xe7ac68, points3d: [], colors: [], format: "triangles", enabled: true, object: null, lastFetch3d: 0 },
   obstacles: { color: 0xff0000, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 5, opacity: 1.0, flatColor: true },
   terrain: { color: 0x2dd4bf, points3d: [], enabled: false, object: null, lastFetch3d: 0, opacity: 0.75 },
   gpu_ground: { color: 0x22c55e, points3d: [], enabled: false, object: null, lastFetch3d: 0, pointSize: 3, opacity: 0.85, flatColor: true },
@@ -1397,6 +1399,9 @@ function updateLayerObject(name) {
     layer.format === "triangles"
       ? makeTerrainMesh(layer.points3d, layer.colors, layer.color)
       : makePointCloud(layer.points3d, layer.color, layer);
+  if (name === "grid_terrain_ackermann" && layer.object) {
+    layer.object.position.y = 0.015;
+  }
   layer.object.visible = layer.enabled;
   layerGroup.add(layer.object);
   if (name === "grid_terrain") {
@@ -1415,6 +1420,9 @@ function updateMappingLayerObject(name) {
     layer.format === "triangles"
       ? makeTerrainMesh(layer.points3d, layer.colors, layer.color)
       : makePointCloud(layer.points3d, layer.color, layer);
+  if (name === "grid_terrain_ackermann" && layer.object) {
+    layer.object.position.y = 0.015;
+  }
   layer.object.visible = layer.enabled;
   mappingLayerGroup.add(layer.object);
   ensureMapRenderLoop();
