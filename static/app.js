@@ -2308,36 +2308,80 @@ function updateMappingExplorationPaths() {
     exploration_global_path: 0x38bdf8,
     exploration_local_path: 0xff9f0a,
   };
+  const dualPathColors = {
+    diff_drive: 0x38bdf8,
+    ackermann: 0xf97316,
+  };
   const trajectoryColor = 0xffe600;
-  Object.entries(state.mappingExtraPaths || {}).forEach(([topic, path]) => {
-    const isTrajectory = Boolean(
-      state.explorationTrajectoryTopic && topic === state.explorationTrajectoryTopic,
-    );
-    if (isTrajectory ? !state.showExplorationTrajectory : !state.showExplorationPaths) return;
-    if (!path || path.length < 2) return;
-    const points = path.map((point) => {
+  const dualTrajectoryColors = {
+    diff_drive: 0xffe600,
+    ackermann: 0xfacc15,
+  };
+
+  const addTube = (rawPts, color, radius, yOffset, name) => {
+    if (!Array.isArray(rawPts) || rawPts.length < 2) return false;
+    const points = [];
+    for (const point of rawPts) {
       const p = pathPointToThree(point);
-      if (isTrajectory) p.y += 0.05;
-      return p;
-    });
+      if (yOffset) p.y += yOffset;
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
+      if (points.length === 0 || points[points.length - 1].distanceToSquared(p) > 1e-6) {
+        points.push(p);
+      }
+    }
+    if (points.length < 2) return false;
     const pathCurve = new THREE.CatmullRomCurve3(points);
     const geometry = new THREE.TubeGeometry(
       pathCurve,
       Math.max(2, points.length * 2),
-      isTrajectory ? 0.14 : 0.16,
+      radius,
       8,
       false,
     );
     const line = new THREE.Mesh(
       geometry,
       new THREE.MeshBasicMaterial({
-        color: isTrajectory ? trajectoryColor : (pathColors[topic] || 0x38bdf8),
+        color,
         transparent: true,
         opacity: 0.92,
       }),
     );
-    line.name = topic;
+    line.name = name;
     mappingExplorationPathGroup.add(line);
+    return true;
+  };
+
+  let drewDualGlobalPath = false;
+  let drewDualTrajectory = false;
+  if (state.mappingVehicles && typeof state.mappingVehicles === "object") {
+    for (const r of ["diff_drive", "ackermann"]) {
+      const mv = state.mappingVehicles[r];
+      if (!mv) continue;
+      if (state.showExplorationPaths &&
+          addTube(mv.exploration_path, dualPathColors[r] || 0x38bdf8, 0.16, 0.03, `exploration_path_${r}`)) {
+        drewDualGlobalPath = true;
+      }
+      if (state.showExplorationTrajectory &&
+          addTube(mv.exploration_trajectory, dualTrajectoryColors[r] || trajectoryColor, 0.14, 0.06, `exploration_trajectory_${r}`)) {
+        drewDualTrajectory = true;
+      }
+    }
+  }
+
+  Object.entries(state.mappingExtraPaths || {}).forEach(([topic, path]) => {
+    const isTrajectory = Boolean(
+      state.explorationTrajectoryTopic && topic === state.explorationTrajectoryTopic,
+    );
+    if (isTrajectory ? !state.showExplorationTrajectory : !state.showExplorationPaths) return;
+    if (isTrajectory && drewDualTrajectory) return;
+    if (!isTrajectory && topic === "exploration_global_path" && drewDualGlobalPath) return;
+    addTube(
+      path,
+      isTrajectory ? trajectoryColor : (pathColors[topic] || 0x38bdf8),
+      isTrajectory ? 0.14 : 0.16,
+      isTrajectory ? 0.05 : 0,
+      topic,
+    );
   });
 }
 
@@ -4577,6 +4621,7 @@ function updateMappingStatus(data) {
   updateCoopMappingFleetUi();
   updateMappingVehicleMarker();
   updateMappingPath();
+  updateMappingExplorationPaths();
   updateCoopFrontierMarkers();
 
   const pill = document.getElementById("coopMappingStatusPill");

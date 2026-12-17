@@ -523,7 +523,11 @@ public:
           std::lock_guard<std::mutex> lock(state_mutex_);
           const auto previous_nav = navigation_pid(vehicle.processes);
           const auto current_nav = navigation_pid(msg);
-          if (previous_nav && previous_nav != current_nav) {
+          const auto previous_exp = target_pid(vehicle.processes, "exploration");
+          const auto current_exp = target_pid(msg, "exploration");
+          if ((previous_nav && previous_nav != current_nav) ||
+            (previous_exp && previous_exp != current_exp))
+          {
             vehicle.clear_tracks();
             vehicle.clear_planner();
           }
@@ -1072,9 +1076,11 @@ public:
       const bool path_fresh = mapping_running &&
         vehicle.mapping_path.received != Clock::time_point{} &&
         now - vehicle.mapping_path.received <= 15s;
-      const bool nav_path_fresh = exploration_running &&
-        vehicle.path.received != Clock::time_point{} &&
-        now - vehicle.path.received <= 10s;
+      const bool nav_path_ready = exploration_running &&
+        vehicle.path.received != Clock::time_point{};
+      const bool traj_fresh = exploration_running &&
+        vehicle.trajectory.received != Clock::time_point{} &&
+        now - vehicle.trajectory.received <= 4s;
       mapping_vehicles[vehicle.name] = {
         {"agent_online", agent_online},
         {"mapping_running", mapping_running},
@@ -1082,7 +1088,8 @@ public:
         {"pose", std::move(pose_json)},
         {"has_tf", has_fresh_tf},
         {"mapping_path", path_fresh ? vehicle.mapping_path.values : json::array()},
-        {"exploration_path", nav_path_fresh ? vehicle.path.values : json::array()},
+        {"exploration_path", nav_path_ready ? vehicle.path.values : json::array()},
+        {"exploration_trajectory", traj_fresh ? vehicle.trajectory.values : json::array()},
       };
     }
     const bool coop_map_valid = coop_map_status_.is_object();
