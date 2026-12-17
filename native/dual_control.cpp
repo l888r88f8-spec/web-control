@@ -266,10 +266,27 @@ struct Vehicle
   Clock::time_point nav_stopped_at{};
   Clock::time_point loc_stopped_at{};
   bool time_synced = false;
-  Track path, trajectory, probe;
+  Track path, mapping_path, trajectory, probe;
   std::shared_ptr<const std::string> grid_terrain_wcb1;
   std::uint64_t grid_terrain_revision{0};
 };
+
+std::array<double, 3> transform_point(
+  const geometry_msgs::msg::Transform & tf, double x, double y, double z)
+{
+  const double qx = tf.rotation.x;
+  const double qy = tf.rotation.y;
+  const double qz = tf.rotation.z;
+  const double qw = tf.rotation.w;
+  const double tx = 2.0 * (qy * z - qz * y);
+  const double ty = 2.0 * (qz * x - qx * z);
+  const double tz = 2.0 * (qx * y - qy * x);
+  return {
+    x + qw * tx + (qy * tz - qz * ty) + tf.translation.x,
+    y + qw * ty + (qz * tx - qx * tz) + tf.translation.y,
+    z + qw * tz + (qx * ty - qy * tx) + tf.translation.z,
+  };
+}
 
 std::optional<std::int32_t> target_pid(const ProcessStatus & status, std::string_view target_name)
 {
@@ -375,6 +392,77 @@ public:
     for (auto & vehicle : vehicles_) {
       setup_vehicle(vehicle);
     }
+    coop_map_status_sub_ = node_.create_subscription<std_msgs::msg::String>(
+      "/coop_map/status", rclcpp::QoS(1).reliable().transient_local(),
+      [this](const std_msgs::msg::String & msg) {
+        try {
+          auto parsed = json::parse(msg.data);
+          if (parsed.is_object()) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            coop_map_status_ = std::move(parsed);
+            coop_map_status_received_ = Clock::now();
+          }
+        } catch (const json::exception &) {
+        }
+      });
+    coop_explore_status_sub_ = node_.create_subscription<std_msgs::msg::String>(
+      "/coop_explore/status", rclcpp::QoS(1).reliable().transient_local(),
+      [this](const std_msgs::msg::String & msg) {
+        try {
+          auto parsed = json::parse(msg.data);
+          if (parsed.is_object()) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            coop_explore_status_ = std::move(parsed);
+            coop_explore_status_received_ = Clock::now();
+          }
+        } catch (const json::exception &) {
+        }
+      });
+    coop_explore_markers_sub_ = node_.create_subscription<visualization_msgs::msg::MarkerArray>(
+      "/coop_explore/markers", rclcpp::QoS(5).reliable(),
+      [this](const visualization_msgs::msg::MarkerArray & msg) {
+        json items = json::array();
+        for (const auto & m : msg.markers) {
+          if (m.action == visualization_msgs::msg::Marker::DELETEALL ||
+            m.action == visualization_msgs::msg::Marker::DELETE)
+          {
+            continue;
+          }
+          if (m.type == visualization_msgs::msg::Marker::SPHERE) {
+            if (!std::isfinite(m.pose.position.x) || !std::isfinite(m.pose.position.y) ||
+              !std::isfinite(m.pose.position.z))
+            {
+              continue;
+            }
+            items.push_back({
+              {"kind", "sphere"},
+              {"ns", m.ns},
+              {"id", m.id},
+              {"color", {m.color.r, m.color.g, m.color.b}},
+              {"scale", m.scale.x},
+              {"pos", {m.pose.position.x, m.pose.position.y, m.pose.position.z}},
+            });
+          } else if (m.type == visualization_msgs::msg::Marker::ARROW && m.points.size() >= 2) {
+            const auto & p0 = m.points[0];
+            const auto & p1 = m.points[1];
+            if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(p0.z) ||
+              !std::isfinite(p1.x) || !std::isfinite(p1.y) || !std::isfinite(p1.z))
+            {
+              continue;
+            }
+            items.push_back({
+              {"kind", "arrow"},
+              {"ns", m.ns},
+              {"id", m.id},
+              {"color", {m.color.r, m.color.g, m.color.b}},
+              {"points", {{p0.x, p0.y, p0.z}, {p1.x, p1.y, p1.z}}},
+            });
+          }
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        coop_explore_markers_ = std::move(items);
+        coop_explore_markers_received_ = Clock::now();
+      });
     // Keep parameter service responses on the default callback group.
     time_mode_group_ = node_.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     time_mode_timer_ = node_.create_wall_timer(1s, [this]() {sync_time_mode_at_startup();},
@@ -528,6 +616,11 @@ public:
         save_track(vehicle.path, msg.header.frame_id, msg.poses,
           [](const auto & item) -> const auto & {return item.pose;});
       }));
+    subscriptions.push_back(node_.create_subscription<nav_msgs::msg::Path>(
+      prefix + "/pgo/map_path", rclcpp::QoS(5).reliable(),
+      [this, &vehicle](const nav_msgs::msg::Path & msg) {
+        save_mapping_track(vehicle.mapping_path, msg.header.frame_id, msg.poses);
+      }));
     subscriptions.push_back(node_.create_subscription<visualization_msgs::msg::MarkerArray>(
       prefix + "/grid_global_planner/terrain", rclcpp::QoS(1).reliable().transient_local(),
       [this, &vehicle](const visualization_msgs::msg::MarkerArray & msg) {
@@ -582,6 +675,44 @@ public:
       }
       if (last_pushed + 1 < poses.size()) {
         append_position(data, get_pose(poses.back()));
+      }
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    track.values = std::move(data);
+    track.received = Clock::now();
+  }
+
+  void save_mapping_track(
+    Track & track, const std::string & frame,
+    const std::vector<geometry_msgs::msg::PoseStamped> & poses)
+  {
+    std::optional<geometry_msgs::msg::TransformStamped> map_tf;
+    const bool in_map = (frame == "map" || frame == "/map" || frame.empty());
+    if (!in_map) {
+      map_tf = tf_.lookup_transform("map", frame);
+    }
+    json data = json::array();
+    if (!poses.empty()) {
+      const auto stride = std::max<std::size_t>(1, (poses.size() + 511) / 512);
+      std::size_t last_pushed = 0;
+      auto push_idx = [&](std::size_t i) {
+          const auto & p = poses[i].pose.position;
+          if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            return;
+          }
+          if (map_tf) {
+            const auto pt = transform_point(map_tf->transform, p.x, p.y, p.z);
+            data.push_back({pt[0], pt[1], pt[2]});
+          } else {
+            data.push_back({p.x, p.y, p.z});
+          }
+        };
+      for (std::size_t i = 0; i < poses.size(); i += stride) {
+        push_idx(i);
+        last_pushed = i;
+      }
+      if (last_pushed + 1 < poses.size()) {
+        push_idx(poses.size() - 1);
       }
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -921,6 +1052,51 @@ public:
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return target_running_unlocked(target, Clock::now());
+  }
+
+  json mapping_state() const
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto now = Clock::now();
+    json mapping_robots = json::array();
+    json mapping_vehicles = json::object();
+    for (const auto & vehicle : vehicles_) {
+      const bool agent_online = vehicle.process_received != Clock::time_point{} &&
+        now - vehicle.process_received <= 3s;
+      const bool mapping_running = vehicle_target_running(vehicle, "mapping", now);
+      const bool exploration_running = vehicle_target_running(vehicle, "exploration", now);
+      if (mapping_running) {
+        mapping_robots.push_back(vehicle.name);
+      }
+      auto [pose_json, has_fresh_tf] = vehicle_pose(vehicle, nullptr);
+      const bool path_fresh = mapping_running &&
+        vehicle.mapping_path.received != Clock::time_point{} &&
+        now - vehicle.mapping_path.received <= 15s;
+      const bool nav_path_fresh = exploration_running &&
+        vehicle.path.received != Clock::time_point{} &&
+        now - vehicle.path.received <= 10s;
+      mapping_vehicles[vehicle.name] = {
+        {"agent_online", agent_online},
+        {"mapping_running", mapping_running},
+        {"exploration_running", exploration_running},
+        {"pose", std::move(pose_json)},
+        {"has_tf", has_fresh_tf},
+        {"mapping_path", path_fresh ? vehicle.mapping_path.values : json::array()},
+        {"exploration_path", nav_path_fresh ? vehicle.path.values : json::array()},
+      };
+    }
+    const bool coop_map_valid = coop_map_status_.is_object();
+    const bool coop_explore_fresh = coop_explore_status_received_ != Clock::time_point{} &&
+      now - coop_explore_status_received_ <= 15s && coop_explore_status_.is_object();
+    const bool markers_fresh = coop_explore_markers_received_ != Clock::time_point{} &&
+      now - coop_explore_markers_received_ <= 10s && coop_explore_markers_.is_array();
+    return {
+      {"mapping_robots", std::move(mapping_robots)},
+      {"mapping_vehicles", std::move(mapping_vehicles)},
+      {"coop_map", coop_map_valid ? coop_map_status_ : json(nullptr)},
+      {"coop_explore", coop_explore_fresh ? coop_explore_status_ : json(nullptr)},
+      {"coop_explore_markers", markers_fresh ? coop_explore_markers_ : json::array()},
+    };
   }
 
   std::string active_mapping_robot() const
@@ -1367,16 +1543,91 @@ public:
           {"lines", result->lines}}, result->ok ? 200 : 400);
     }
     const auto & body = request.body;
-    auto * vehicle = find(body.value("robot", std::string{}));
+    const std::string requested_robot = body.value("robot", std::string{});
+    const std::string target = body.value("target", std::string{});
+    const std::string action = body.value("action", std::string{});
+
+    // Fleet batch control (robot == "all") for cooperative mapping/exploration:
+    // starts/stops all currently online vehicles cleanly in one call.
+    if (requested_robot == "all" && (target == "mapping" || target == "exploration")) {
+      std::vector<Vehicle *> targets_list;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto now = Clock::now();
+        for (auto & v : vehicles_) {
+          if (v.process_received != Clock::time_point{} && now - v.process_received <= 3s) {
+            targets_list.push_back(&v);
+          }
+        }
+      }
+      if (targets_list.empty()) {
+        return reply(false, "当前没有在线的车端进程代理", 503);
+      }
+      if ((action == "start" || action == "restart") && target == "mapping" && coop_mapping_hook_) {
+        coop_mapping_hook_(true);
+      }
+      json results = json::object();
+      std::vector<std::string> ok_robots;
+      std::vector<std::string> err_msgs;
+      for (Vehicle * v : targets_list) {
+        HttpRequest sub = request;
+        sub.body = body;
+        sub.body["robot"] = v->name;
+        const auto res = process_single_vehicle(v, sub, map);
+        json parsed_body = json::object();
+        if (res.body && !res.body->empty()) {
+          try {
+            parsed_body = json::parse(*res.body);
+          } catch (const json::exception &) {
+          }
+        }
+        results[v->name] = {{"status", res.status}, {"body", parsed_body}};
+        if (res.status == 200) {
+          ok_robots.push_back(v->name);
+        } else {
+          err_msgs.push_back(v->name + ": " + parsed_body.value("message", "failed"));
+        }
+      }
+      if (action == "stop" && target == "mapping" && coop_mapping_hook_ && !target_running("mapping")) {
+        coop_mapping_hook_(false);
+      }
+      if (ok_robots.empty()) {
+        std::string joined;
+        for (std::size_t i = 0; i < err_msgs.size(); ++i) {
+          if (i > 0) {joined += "; ";}
+          joined += err_msgs[i];
+        }
+        return reply(false, joined.empty() ? "批量操作失败" : joined, 409);
+      }
+      std::string summary = (action == "stop" ? "已停止 " : "已启动 ");
+      for (std::size_t i = 0; i < ok_robots.size(); ++i) {
+        if (i > 0) {summary += ", ";}
+        summary += ok_robots[i];
+      }
+      if (!err_msgs.empty()) {
+        summary += "（部分跳过: " + err_msgs.front() + "）";
+      }
+      return HttpResponse::json({{"ok", true}, {"message", summary}, {"results", results}}, 200);
+    }
+
+    auto * vehicle = find(requested_robot);
     if (!vehicle) {
       return reply(false, "invalid robot", 400);
     }
+    return process_single_vehicle(vehicle, request, map);
+  }
+
+  HttpResponse process_single_vehicle(
+    Vehicle * vehicle, const HttpRequest & request, const MapSelection & map)
+  {
+    const auto & body = request.body;
     auto cmd = std::make_shared<ProcessControl::Request>();
     cmd->target = body.value("target", std::string{});
     cmd->action = body.value("action", std::string{});
     cmd->map_path = body.value("map_path", map.name.value_or(""));
     const std::string default_planner =
-      (cmd->target == "exploration") ? std::string("multilayer") : std::string("grid");
+      (cmd->target == "mapping" || cmd->target == "exploration") ?
+      std::string("coop") : std::string("grid");
     cmd->planner = body.value("planner", default_planner);
     cmd->use_sim = use_sim_time_;
     if (cmd->action == "start" || cmd->action == "restart") {
@@ -1392,10 +1643,6 @@ public:
               [](const auto & item) {return item.active_task_id != 0;}))
           {
             return reply(false, "请先停止协同任务，再启动建图或探索", 409);
-          }
-          const auto active_mapper = active_mapping_robot_unlocked(now);
-          if (!active_mapper.empty() && active_mapper != vehicle->name) {
-            return reply(false, "另一台车 (" + active_mapper + ") 正在建图或探索，请先停止后再切换", 409);
           }
           if (vehicle_target_running(*vehicle, "localization", now) ||
             vehicle_target_running(*vehicle, "navigation", now))
@@ -1417,12 +1664,30 @@ public:
       if (const auto error = verify_time_mode(vehicle->name)) {
         return *error;
       }
+      if (cmd->target == "mapping" && coop_mapping_hook_) {
+        coop_mapping_hook_(true);
+      }
+    }
+    if (cmd->target == "mapping" && cmd->action == "stop") {
+      bool exp_running = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        exp_running = vehicle_target_running(*vehicle, "exploration", Clock::now());
+      }
+      if (exp_running) {
+        auto stop_exp = std::make_shared<ProcessControl::Request>();
+        stop_exp->target = "exploration";
+        stop_exp->action = "stop";
+        stop_exp->use_sim = use_sim_time_;
+        call<ProcessControl>(vehicle->agent, stop_exp, 3000ms);
+      }
     }
     const auto result = call<ProcessControl>(vehicle->agent, cmd, 3500ms);
     if (!result) {
       return reply(false, "process agent unavailable", 503);
     }
     if (result->ok) {
+      bool any_mapping_left = false;
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         const auto now = Clock::now();
@@ -1447,7 +1712,19 @@ public:
           } else {
             vehicle->loc_stopped_at = Clock::time_point{};
           }
+        } else if (cmd->target == "mapping" && cmd->action == "stop") {
+          vehicle->mapping_path = {};
         }
+        any_mapping_left = target_running_unlocked("mapping", now);
+      }
+      if (cmd->target == "mapping" && cmd->action == "stop" && !any_mapping_left && coop_mapping_hook_) {
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          coop_map_status_ = nullptr;
+          coop_explore_status_ = nullptr;
+          coop_explore_markers_ = json::array();
+        }
+        coop_mapping_hook_(false);
       }
       if (cmd->target == "navigation" && cmd->action != "start") {
         vehicle->robot->navigation_stopped();
@@ -1803,6 +2080,16 @@ public:
   rclcpp::Client<SetMission>::SharedPtr append_tasks_client_;
   rclcpp::Subscription<MissionState>::SharedPtr mission_sub_;
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr coop_map_status_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr coop_explore_status_sub_;
+  rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr coop_explore_markers_sub_;
+  json coop_map_status_ = nullptr;
+  Clock::time_point coop_map_status_received_{};
+  json coop_explore_status_ = nullptr;
+  Clock::time_point coop_explore_status_received_{};
+  json coop_explore_markers_ = json::array();
+  Clock::time_point coop_explore_markers_received_{};
+  std::function<void(bool)> coop_mapping_hook_;
   std::mutex map_mutex_;
   std::filesystem::path map_path_;
   json map_points_ = json::array();
@@ -1840,6 +2127,11 @@ void DualControl::clear_tracks()
   }
 }
 
+void DualControl::set_coop_mapping_hook(std::function<void(bool ensure_running)> hook)
+{
+  impl_->coop_mapping_hook_ = std::move(hook);
+}
+
 bool DualControl::busy() const {return impl_->busy();}
 bool DualControl::map_in_use() const {return impl_->map_in_use();}
 bool DualControl::target_running(const std::string & target) const
@@ -1849,6 +2141,10 @@ bool DualControl::target_running(const std::string & target) const
 std::string DualControl::active_mapping_robot() const
 {
   return impl_->active_mapping_robot();
+}
+json DualControl::mapping_state() const
+{
+  return impl_->mapping_state();
 }
 json DualControl::state(
   const std::string & focus, const std::optional<std::string> & selected_map) const

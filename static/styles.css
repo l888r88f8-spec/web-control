@@ -1795,6 +1795,79 @@ button.stop-log:disabled:hover,
   min-width: 0;
 }
 
+.coop-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.coop-map-head h2 {
+  margin: 0;
+}
+
+.coop-map-fleet {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.coop-map-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.coop-map-name {
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 56px;
+}
+
+.coop-map-name.is-diff {
+  color: #76beca;
+}
+
+.coop-map-name.is-ack {
+  color: #e7ac68;
+}
+
+.coop-map-row-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.coop-map-row-actions button.is-running {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #fecaca;
+}
+
+.coop-map-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.coop-map-metrics .metric-tile {
+  padding: 5px 6px;
+}
+
+.coop-map-metrics .metric-tile dt {
+  font-size: 10px;
+}
+
+.coop-map-metrics .metric-tile dd {
+  font-size: 12px;
+}
+
 .coop-single-nav {
   display: grid;
   gap: 7px;

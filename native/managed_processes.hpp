@@ -16,8 +16,9 @@
 
 namespace web_control
 {
-inline constexpr std::array<const char *, 7> managed_targets{
-  "chassis", "imu", "lidar", "localization", "navigation", "mapping", "exploration"};
+inline constexpr std::array<const char *, 8> managed_targets{
+  "chassis", "imu", "lidar", "localization", "navigation", "mapping", "exploration",
+  "coop_mapping"};
 
 struct ManagedLaunch
 {
@@ -36,6 +37,7 @@ struct ManagedProcessConfig
     {"navigation", {"p2p_move_base", "p2p_move_base_navigation.launch.py", ""}},
     {"mapping", {"lio_sam_hesai", "mapping.launch.py", "use_rviz:=false"}},
     {"exploration", {"multilayer_exploration", "multilayer_exploration.launch.py", "use_rviz:=false"}},
+    {"coop_mapping", {"dddmr_coop_navigation", "coop_exploration.launch.py", "mapping_group:=G3"}},
   };
   std::filesystem::path log_directory;
   std::size_t max_lines = 400;

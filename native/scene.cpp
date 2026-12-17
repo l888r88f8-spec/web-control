@@ -201,10 +201,10 @@ Scene::Scene(rclcpp::Node & node, const TfTree & tf)
   add_cloud({"nav", "obstacles"}, "obstacle_topic", "/local_grid/obstacle_cloud", false);
   add_cloud({"nav", "grid_terrain"}, "grid_terrain_topic", "/grid_global_planner/terrain", true, false, true);
   add_cloud({"nav", "gpu_ground"}, "gpu_ground_topic", "/local_grid/ground_cloud", false);
-  add_cloud({"mapping", "global_map"}, "mapping_global_map_topic", "/lio_sam/mapping/map_global",
-    false, false, true);
-  add_cloud({"mapping", "ground"}, "mapping_ground_topic", "/lio_sam/mapping/ground_cloud_global",
-    false, false, true);
+  add_cloud({"mapping", "global_map"}, "mapping_global_map_topic", "/coop_map/global_cloud",
+    true, false, true);
+  add_cloud({"mapping", "ground"}, "mapping_ground_topic", "/coop_map/ground_cloud",
+    true, false, true);
   add_cloud({"mapping", "frontier"}, "exploration_frontier_topic", "/uncovered_frontier_cloud", false);
   add_cloud({"mapping", "terrain"}, "exploration_terrain_topic", "/terrain_map", false);
   add_cloud({"mapping", "grid_terrain"}, "exploration_grid_terrain_topic", "/grid_global_planner/terrain", true, false, true);

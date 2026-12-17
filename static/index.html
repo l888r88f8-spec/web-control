@@ -273,32 +273,11 @@
         </header>
 
         <div class="pinned-top-bar">
-          <div class="pinned-row" id="vehicleSelectRow" hidden>
-            <label for="vehicleSelect">车型</label>
-            <select id="vehicleSelect" disabled aria-describedby="vehicleStatus">
-              <option value="dual">车队模式</option>
-            </select>
-          </div>
           <div class="pinned-row pinned-map-row">
             <label for="mapSelect">地图</label>
             <select id="mapSelect" aria-label="Selected map" disabled></select>
             <button id="refreshMaps" class="coop-mini-btn" type="button">刷新</button>
           </div>
-          <details class="compact-details single-only">
-            <summary>地图加载与重定位选项</summary>
-            <div class="compact-details-body">
-              <div class="map-mode-picker">
-                <label for="mapMode">加载方式</label>
-                <select id="mapMode" aria-label="地图加载方式" disabled>
-                  <option value="auto">自动（有分块优先）</option>
-                  <option value="tiled">分块</option>
-                  <option value="global">全局</option>
-                </select>
-              </div>
-              <button id="autoRelocalizationToggle" class="map-auto-relocalization start-log" type="button" aria-pressed="false" disabled>开启自动重定位</button>
-            </div>
-          </details>
-          <p id="vehicleStatus" class="map-note" role="status" aria-live="polite" hidden></p>
           <p id="mapWarning" class="map-warning" role="status" hidden></p>
           <p id="mapStatus" class="result" role="status" aria-live="polite" hidden></p>
           <p id="mapLockNote" class="map-note" hidden></p>
@@ -665,19 +644,62 @@
         </div>
 
         <div id="mappingSidebar" class="panel-view mapping-workbench" data-panel="mapping">
-          <div class="dual-context-notice mapping-robot-bar" role="region" aria-label="建图目标车辆">
-            <label for="mappingRobotSelect">建图车辆</label>
-            <select id="mappingRobotSelect" aria-label="建图目标车辆">
-              <option value="diff_drive">差速车</option>
-              <option value="ackermann">阿克曼车</option>
-            </select>
-            <span id="mappingRobotStatus" class="coop-badge">离线</span>
-          </div>
           <section class="startup-card">
-            <h2>建图操作</h2>
+            <div class="coop-map-head">
+              <h2>双车协同建图与探索</h2>
+              <span id="coopMappingStatusPill" class="coop-badge">融合待机</span>
+            </div>
+            <div class="mapping-operation-row">
+              <div class="actions">
+                <button id="coopMappingAllToggle" class="start-log" type="button" aria-pressed="false">启动双车建图</button>
+                <button id="coopExploreAllToggle" class="start-log" type="button" aria-pressed="false">启动协同探索</button>
+                <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
+                <button id="openSaveMap" type="button" disabled>保存冻结地图</button>
+              </div>
+              <div class="coop-map-fleet" id="coopMappingFleet">
+                <div class="coop-map-row" data-coop-map-row="diff_drive">
+                  <span class="coop-map-name is-diff">差速车</span>
+                  <span class="coop-badge" data-coop-map-badge="diff_drive">离线</span>
+                  <div class="coop-map-row-actions">
+                    <button class="coop-mini-btn" type="button" data-coop-map-robot="diff_drive" data-coop-map-target="mapping">建图</button>
+                    <button class="coop-mini-btn" type="button" data-coop-map-robot="diff_drive" data-coop-map-target="exploration">探索</button>
+                  </div>
+                </div>
+                <div class="coop-map-row" data-coop-map-row="ackermann">
+                  <span class="coop-map-name is-ack">阿克曼车</span>
+                  <span class="coop-badge" data-coop-map-badge="ackermann">离线</span>
+                  <div class="coop-map-row-actions">
+                    <button class="coop-mini-btn" type="button" data-coop-map-robot="ackermann" data-coop-map-target="mapping">建图</button>
+                    <button class="coop-mini-btn" type="button" data-coop-map-robot="ackermann" data-coop-map-target="exploration">探索</button>
+                  </div>
+                </div>
+              </div>
+              <dl class="metrics coop-map-metrics" id="coopMappingMetrics">
+                <div class="metric-tile"><dt>子图 (差/阿)</dt><dd id="coopSubmapCount">0 / 0</dd></div>
+                <div class="metric-tile"><dt>跨车回环</dt><dd id="coopInterLoops">0</dd></div>
+                <div class="metric-tile"><dt>ICP / 重建</dt><dd id="coopIcpStats">--</dd></div>
+                <div class="metric-tile"><dt>前沿 (总/专)</dt><dd id="coopFrontierStats">0 / 0</dd></div>
+                <div class="metric-tile"><dt>已探面积</dt><dd id="coopCoverageArea">--</dd></div>
+                <div class="metric-tile"><dt>重复覆盖</dt><dd id="coopDuplicateRatio">--</dd></div>
+              </dl>
+              <p class="mapping-operation-status">
+                <span>探索</span>
+                <span id="explorationStatus" role="status" aria-live="polite">未启动</span>
+              </p>
+              <p id="saveMapStatus" class="result" role="status" aria-live="polite">启动建图后可保存冻结地图。</p>
+              <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
+            </div>
+            <div class="dual-context-notice mapping-robot-bar" role="region" aria-label="遥控与硬件目标车辆">
+              <label for="mappingRobotSelect">遥控/硬件</label>
+              <select id="mappingRobotSelect" aria-label="遥控与硬件目标车辆">
+                <option value="diff_drive">差速车</option>
+                <option value="ackermann">阿克曼车</option>
+              </select>
+              <span id="mappingRobotStatus" class="coop-badge">离线</span>
+            </div>
             <div class="mapping-hardware">
               <div class="mapping-hardware-head">
-                <h3>硬件</h3>
+                <h3>车端硬件</h3>
                 <div class="startup-rate-row">
                   <span class="rate-chip" data-diagnostics-chip="imu">IMU --</span>
                   <span class="rate-chip" data-diagnostics-chip="lidar">雷达 --</span>
@@ -689,32 +711,18 @@
                 <button class="start-log" data-managed-target="lidar" data-process-label="雷达" type="button" aria-pressed="false">启动雷达</button>
               </div>
             </div>
-            <div class="mapping-operation-row">
-              <div class="actions">
-                <button id="mappingProcessToggle" class="start-log" data-managed-target="mapping" data-process-label="建图" type="button" aria-pressed="false">启动建图</button>
-                <button id="explorationProcessToggle" class="start-log" data-managed-target="exploration" data-process-label="自主探索" type="button" aria-pressed="false">启动自主探索</button>
-                <button id="mappingJoystickToggle" class="start-log" type="button" aria-pressed="false" aria-controls="mappingJoystick">显示轮盘</button>
-                <button id="openSaveMap" type="button" disabled>保存地图</button>
-              </div>
-              <p class="mapping-operation-status">
-                <span>探索</span>
-                <span id="explorationStatus" role="status" aria-live="polite">未启动</span>
-              </p>
-              <p id="saveMapStatus" class="result" role="status" aria-live="polite">启动建图后可保存地图。</p>
-              <p class="result startup-status" data-managed-status role="status" aria-live="polite" hidden></p>
-            </div>
           </section>
 
           <details id="mappingLayers" class="mapping-disclosure" open>
             <summary>地图图层</summary>
             <div class="mapping-disclosure-body layer-grid">
-              <label><input type="checkbox" data-mapping-layer="global_map" checked> 全局点云</label>
+              <label><input type="checkbox" data-mapping-layer="global_map" checked> 融合全局点云</label>
               <label><input type="checkbox" data-mapping-layer="grid_terrain" checked> 多层地形网格</label>
-              <label><input type="checkbox" data-mapping-layer="frontier" checked> 探索边界</label>
-              <label><input type="checkbox" id="mappingPathLayer" checked> 建图轨迹</label>
+              <label><input type="checkbox" id="coopFrontierMarkersLayer" checked> 异构前沿与分配</label>
+              <label><input type="checkbox" id="mappingPathLayer" checked> 双车建图轨迹</label>
               <label><input type="checkbox" id="explorationPathsLayer" checked> 探索路径</label>
               <label><input type="checkbox" id="explorationWaypointLayer" checked> 探索航点</label>
-              <label><input type="checkbox" id="mappingVehicleLayer" checked> 车辆位姿</label>
+              <label><input type="checkbox" id="mappingVehicleLayer" checked> 双车位姿模型</label>
             </div>
           </details>
 
@@ -758,6 +766,13 @@
           <details class="mapping-disclosure">
             <summary>建图与硬件日志</summary>
             <div class="mapping-disclosure-body terminal-list">
+              <article class="terminal">
+                <div class="terminal-header">
+                  <span>中心融合 / 前沿 (M02/M03)</span>
+                  <span id="coopMappingLogState" data-log-state="coop_mapping" class="pill waiting">未启动</span>
+                </div>
+                <pre id="coopMappingLogs" data-log-output="coop_mapping"></pre>
+              </article>
               <article class="terminal">
                 <div class="terminal-header">
                   <span>建图</span>

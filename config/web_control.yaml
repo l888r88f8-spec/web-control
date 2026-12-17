@@ -16,10 +16,10 @@ web_control:
     gpu_ground_topic: "/diff_drive/local_grid/ground_cloud"          # Live local grid ground debug cloud
     odom_topic: "/diff_drive/localization/odometry"                  # Navigation odometry
 
-    mapping_global_map_topic: "/diff_drive/pgo/global_map"                    # 回环修正后的地图预览
-    mapping_ground_topic: "/diff_drive/pgo/ground_map"                        # 保存后发布地面地图预览
-    mapping_path_topic: "/diff_drive/pgo/map_path"                            # 回环修正后的关键帧轨迹
-    mapping_odom_topic: "/diff_drive/pgo/map_odom"                            # 地图坐标系中的实时位姿
+    mapping_global_map_topic: "/coop_map/global_cloud"                        # M02 双车融合全局点云
+    mapping_ground_topic: "/coop_map/ground_cloud"                            # M02 双车融合地面点云
+    mapping_path_topic: "/diff_drive/pgo/map_path"                            # 差速车关键帧轨迹（双车轨迹由 DualControl 统一提供）
+    mapping_odom_topic: "/diff_drive/pgo/map_odom"                            # 差速车建图位姿（双车位姿由 DualControl TF 提供）
     exploration_frontier_topic: "/diff_drive/uncovered_frontier_cloud"        # Exploration uncovered frontier cloud
     exploration_terrain_topic: "/diff_drive/terrain_map"                      # TARE terrain analysis traversability cloud
     exploration_grid_terrain_topic: "/diff_drive/grid_global_planner/terrain" # Unified multilayer exploration online terrain mesh (MarkerArray)
@@ -61,8 +61,11 @@ web_control:
     mapping_launch_package: "pgo"
     mapping_launch_file: "hesai_mapping.launch.py"
     mapping_launch_args: "robot:=diff_drive use_rviz:=false"
-    save_map_service: "/diff_drive/pgo/save_map_options"
+    save_map_service: "/coop_map/save_maps"
     export_grid_map_topic: "/diff_drive/grid_global_planner/export_grid_map"
+    coop_mapping_launch_package: "dddmr_coop_navigation"
+    coop_mapping_launch_file: "coop_exploration.launch.py"
+    coop_mapping_launch_args: "mapping_group:=G3"
     exploration_launch_package: "multilayer_exploration"          # Exploration launch package (multilayer_exploration | tare_exploration)
     exploration_launch_file: "multilayer_exploration.launch.py"   # Exploration launch file
     exploration_launch_args: "robot:=diff_drive use_rviz:=false"  # Extra exploration launch args

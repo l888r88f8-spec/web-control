@@ -162,6 +162,10 @@ const state = {
   mappingOdom: null,
   mappingPath: [],
   mappingExtraPaths: {},
+  mappingVehicles: null,
+  coopExploreMarkers: [],
+  showCoopFrontierMarkers: true,
+  coopMappingBusy: false,
   explorationTrajectoryTopic: "/best_trajectory",
   explorationState: null,
   explorationWaypoint: null,
@@ -273,6 +277,7 @@ const mappingPathGroup = new THREE.Group();
 const mappingExplorationPathGroup = new THREE.Group();
 const mappingWaypointGroup = new THREE.Group();
 const mappingVehicleGroup = new THREE.Group();
+const mappingCoopFrontierGroup = new THREE.Group();
 const perceptionWindowGroup = new THREE.Group();
 const singleSimSceneGroup = new THREE.Group();
 const singleOfflineGridGroup = new THREE.Group();
@@ -299,6 +304,7 @@ scene.add(
   mappingExplorationPathGroup,
   mappingWaypointGroup,
   mappingVehicleGroup,
+  mappingCoopFrontierGroup,
   perceptionWindowGroup,
   singleSimSceneGroup,
   singleOfflineGridGroup,
@@ -592,35 +598,111 @@ function activeMappingRobot() {
 }
 
 function syncUnifiedMappingTargets(data) {
-  if (!data || state.vehicle?.active !== "dual") return;
+  if (!data) return;
   state.coopVehicles = data.vehicles || {};
   const select = document.getElementById("mappingRobotSelect");
   const badge = document.getElementById("mappingRobotStatus");
-  const activeMapper = data.active_mapping_robot || "";
   if (select) {
-    if (activeMapper === "diff_drive" || activeMapper === "ackermann") {
-      select.value = activeMapper;
-      select.disabled = true;
-      select.title = "停止建图与探索后可切换建图车辆";
-    } else {
-      select.disabled = false;
-      select.title = "选择执行建图与自主探索的车端板子";
-    }
+    select.disabled = false;
+    select.title = "选择遥控轮盘与车端硬件按钮控制的目标车辆";
   }
   const robot = activeMappingRobot();
   const info = state.coopVehicles[robot];
   const online = Boolean(info?.agent_online);
+  const procMap = (info?.processes && typeof info.processes === "object") ? info.processes : {};
+  const getRunning = (pMap, target) => {
+    const item = Array.isArray(pMap) ? pMap.find((p) => p.target === target) : pMap?.[target];
+    return Boolean(item?.running);
+  };
   if (badge) {
-    badge.textContent = online ? (activeMapper === robot ? "建图中" : "在线") : "离线";
+    const isMap = getRunning(procMap, "mapping");
+    const isExp = getRunning(procMap, "exploration");
+    badge.textContent = !online ? "离线" : (isExp ? "探索中" : (isMap ? "建图中" : "在线"));
     badge.className = `coop-badge ${online ? "is-good" : ""}`;
   }
-  const procMap = (info?.processes && typeof info.processes === "object") ? info.processes : {};
-  for (const target of ["mapping", "exploration", "chassis", "imu", "lidar"]) {
-    const item = Array.isArray(procMap)
-      ? procMap.find((p) => p.target === target)
-      : procMap[target];
-    setManagedProcessRunning(target, Boolean(item?.running));
+  for (const target of ["chassis", "imu", "lidar"]) {
+    setManagedProcessRunning(target, getRunning(procMap, target));
     updateManagedProcessButton(target);
+  }
+  updateCoopMappingFleetUi();
+}
+
+function updateCoopMappingFleetUi() {
+  const vehicles = state.coopVehicles || {};
+  const mapVehicles = state.mappingVehicles || {};
+  let anyMapping = false;
+  let anyExploring = false;
+  let anyOnline = false;
+
+  for (const r of ["diff_drive", "ackermann"]) {
+    const vInfo = vehicles[r] || {};
+    const mvInfo = mapVehicles[r] || {};
+    const pMap = (vInfo.processes && typeof vInfo.processes === "object") ? vInfo.processes : {};
+    const procRunning = (target) => {
+      const item = Array.isArray(pMap) ? pMap.find((p) => p.target === target) : pMap?.[target];
+      return Boolean(item?.running);
+    };
+    const online = Boolean(vInfo.agent_online || mvInfo.agent_online);
+    const mapRun = Boolean(mvInfo.mapping_running ?? procRunning("mapping"));
+    const expRun = Boolean(mvInfo.exploration_running ?? procRunning("exploration"));
+    if (online) anyOnline = true;
+    if (mapRun) anyMapping = true;
+    if (expRun) anyExploring = true;
+
+    const badge = document.querySelector(`[data-coop-map-badge="${r}"]`);
+    if (badge) {
+      badge.textContent = !online ? "离线" : (expRun ? "探索中" : (mapRun ? "建图中" : "在线"));
+      badge.className = `coop-badge ${online ? "is-good" : ""}`;
+    }
+    const mapBtn = document.querySelector(`[data-coop-map-robot="${r}"][data-coop-map-target="mapping"]`);
+    if (mapBtn) {
+      mapBtn.textContent = mapRun ? "停建图" : "建图";
+      mapBtn.classList.toggle("is-running", mapRun);
+      mapBtn.disabled = state.coopMappingBusy || !online;
+    }
+    const expBtn = document.querySelector(`[data-coop-map-robot="${r}"][data-coop-map-target="exploration"]`);
+    if (expBtn) {
+      expBtn.textContent = expRun ? "停探索" : "探索";
+      expBtn.classList.toggle("is-running", expRun);
+      expBtn.disabled = state.coopMappingBusy || !online || (!mapRun && !expRun);
+    }
+  }
+
+  state.mappingRunning = anyMapping;
+  state.explorationRunning = anyExploring;
+  const allMapBtn = document.getElementById("coopMappingAllToggle");
+  if (allMapBtn) {
+    allMapBtn.textContent = anyMapping ? "停止双车建图" : "启动双车建图";
+    allMapBtn.setAttribute("aria-pressed", String(anyMapping));
+    allMapBtn.classList.toggle("active", anyMapping);
+    allMapBtn.disabled = state.coopMappingBusy || (!anyOnline && !anyMapping);
+  }
+  const allExpBtn = document.getElementById("coopExploreAllToggle");
+  if (allExpBtn) {
+    allExpBtn.textContent = anyExploring ? "停止协同探索" : "启动协同探索";
+    allExpBtn.setAttribute("aria-pressed", String(anyExploring));
+    allExpBtn.classList.toggle("active", anyExploring);
+    allExpBtn.disabled = state.coopMappingBusy || (!anyMapping && !anyExploring);
+  }
+}
+
+async function runCoopMappingAction(robot, target, action) {
+  if (state.coopMappingBusy) return;
+  state.coopMappingBusy = true;
+  updateCoopMappingFleetUi();
+  try {
+    const payload = { robot, target, action, planner: "coop" };
+    const response = await postJson("/api/coop/process", payload);
+    setManagedActionStatus(response.message || (action === "stop" ? "已停止" : "已启动"));
+    if (target === "mapping" && action === "stop" && robot === "all") {
+      clearMappingSceneState();
+    }
+    await Promise.all([pollState(), pollMappingState()]);
+  } catch (error) {
+    setManagedActionStatus(`操作失败: ${error.message}`);
+  } finally {
+    state.coopMappingBusy = false;
+    updateCoopMappingFleetUi();
   }
 }
 
@@ -1395,10 +1477,13 @@ function clearMappingSceneState() {
   state.mappingPath = [];
   state.mappingExtraPaths = {};
   state.mappingOdom = null;
+  state.mappingVehicles = null;
+  state.coopExploreMarkers = [];
   updateMappingPath();
   updateMappingExplorationPaths();
   updateMappingPose(null);
   clearGroup(mappingVehicleGroup);
+  disposeGroupResources(mappingCoopFrontierGroup);
   ensureMapRenderLoop();
 }
 
@@ -1862,21 +1947,80 @@ function updateVehicleMarker() {
 }
 
 function updateMappingVehicleMarker() {
-  const pose = state.showMappingVehicle ? state.mappingOdom?.vehicle_pose : null;
-  const vehicleType = state.vehicle?.active === "dual"
-    ? activeMappingRobot()
-    : activeSingleVehicleType();
-  if (mappingVehicleGroup.userData.activeVehicleType !== vehicleType) {
+  if (!state.showMappingVehicle) {
     clearGroup(mappingVehicleGroup);
-    mappingVehicleGroup.userData.activeVehicleType = vehicleType;
+    ensureMapRenderLoop();
+    return;
   }
-  updateMarkerSlot(
-    mappingVehicleGroup,
-    "mapping-vehicle",
-    () => makeVehicleMarker(pose, 0x32d74b, vehicleType),
-    pose,
-    0,
-  );
+  const mv = state.mappingVehicles;
+  const dualColors = { diff_drive: 0x76beca, ackermann: 0xe7ac68 };
+  let drewAny = false;
+  if (mv && typeof mv === "object") {
+    for (const r of ["diff_drive", "ackermann"]) {
+      const info = mv[r];
+      const pose = info && info.has_tf && info.pose ? info.pose : null;
+      if (pose) drewAny = true;
+      updateMarkerSlot(
+        mappingVehicleGroup,
+        `mapping-vehicle-${r}`,
+        () => makeVehicleMarker(pose, dualColors[r], r),
+        pose,
+        0,
+      );
+    }
+  }
+  if (!drewAny) {
+    const fallbackPose = state.mappingOdom?.vehicle_pose || null;
+    const vehicleType = activeMappingRobot();
+    updateMarkerSlot(
+      mappingVehicleGroup,
+      "mapping-vehicle-fallback",
+      () => makeVehicleMarker(fallbackPose, dualColors[vehicleType] || 0x32d74b, vehicleType),
+      fallbackPose,
+      0,
+    );
+  } else {
+    updateMarkerSlot(mappingVehicleGroup, "mapping-vehicle-fallback", () => null, null, 0);
+  }
+  ensureMapRenderLoop();
+}
+
+function updateCoopFrontierMarkers() {
+  ensureMapRenderLoop();
+  disposeGroupResources(mappingCoopFrontierGroup);
+  if (!state.showCoopFrontierMarkers || !Array.isArray(state.coopExploreMarkers)) return;
+  for (const item of state.coopExploreMarkers) {
+    const c = Array.isArray(item.color) && item.color.length >= 3
+      ? new THREE.Color(item.color[0], item.color[1], item.color[2])
+      : new THREE.Color(0x22d3ee);
+    if (item.kind === "sphere" && Array.isArray(item.pos) && item.pos.length >= 3) {
+      const radius = Number.isFinite(item.scale) ? Math.max(0.18, item.scale * 0.5) : 0.30;
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(radius, 14, 14),
+        new THREE.MeshStandardMaterial({
+          color: c,
+          emissive: c,
+          emissiveIntensity: 0.45,
+          roughness: 0.35,
+          transparent: true,
+          opacity: 0.9,
+        }),
+      );
+      mesh.position.copy(rosToThree(item.pos[0], item.pos[1], item.pos[2]));
+      mappingCoopFrontierGroup.add(mesh);
+    } else if (item.kind === "arrow" && Array.isArray(item.points) && item.points.length >= 2) {
+      const p0 = rosToThree(item.points[0][0], item.points[0][1], item.points[0][2]);
+      const p1 = rosToThree(item.points[1][0], item.points[1][1], item.points[1][2]);
+      const dir = new THREE.Vector3().subVectors(p1, p0);
+      const len = dir.length();
+      if (len > 0.05) {
+        const arrow = new THREE.ArrowHelper(
+          dir.normalize(), p0, len, c.getHex(), Math.min(0.65, len * 0.25), 0.32,
+        );
+        mappingCoopFrontierGroup.add(arrow);
+      }
+    }
+  }
 }
 
 // --- Perception window overlay
@@ -2117,16 +2261,36 @@ function updatePaths() {
 function updateMappingPath() {
   ensureMapRenderLoop();
   disposeGroupResources(mappingPathGroup);
-  if (!state.showMappingPath || !state.mappingPath || state.mappingPath.length < 2) return;
-  const points = state.mappingPath.map((point) => pathPointToThree(point));
-  const pathCurve = new THREE.CatmullRomCurve3(points);
-  const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.16, 8, false);
-  const line = new THREE.Mesh(
-    geometry,
-    new THREE.MeshBasicMaterial({ color: 0x32d74b, transparent: true, opacity: 0.9 }),
-  );
-  line.name = "mapping_path";
-  mappingPathGroup.add(line);
+  if (!state.showMappingPath) return;
+  const dualColors = { diff_drive: 0x76beca, ackermann: 0xe7ac68 };
+  let drewDual = false;
+  if (state.mappingVehicles && typeof state.mappingVehicles === "object") {
+    for (const r of ["diff_drive", "ackermann"]) {
+      const pts = state.mappingVehicles[r]?.mapping_path;
+      if (!Array.isArray(pts) || pts.length < 2) continue;
+      drewDual = true;
+      const threePts = pts.map((point) => pathPointToThree(point));
+      const curve = new THREE.CatmullRomCurve3(threePts);
+      const geometry = new THREE.TubeGeometry(curve, Math.max(2, threePts.length * 2), 0.14, 8, false);
+      const line = new THREE.Mesh(
+        geometry,
+        new THREE.MeshBasicMaterial({ color: dualColors[r], transparent: true, opacity: 0.92 }),
+      );
+      line.name = `mapping_path_${r}`;
+      mappingPathGroup.add(line);
+    }
+  }
+  if (!drewDual && state.mappingPath && state.mappingPath.length >= 2) {
+    const points = state.mappingPath.map((point) => pathPointToThree(point));
+    const pathCurve = new THREE.CatmullRomCurve3(points);
+    const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.16, 8, false);
+    const line = new THREE.Mesh(
+      geometry,
+      new THREE.MeshBasicMaterial({ color: 0x32d74b, transparent: true, opacity: 0.9 }),
+    );
+    line.name = "mapping_path";
+    mappingPathGroup.add(line);
+  }
 }
 
 function updateMappingExplorationPaths() {
@@ -2244,7 +2408,7 @@ async function pollDualVehiclePoses() {
 
 async function pollLogs() {
   try {
-    const url = `/api/logs?chassis=${lastLogSeq.chassis}&imu=${lastLogSeq.imu}&lidar=${lastLogSeq.lidar}&localization=${lastLogSeq.localization}&navigation=${lastLogSeq.navigation}&mapping=${lastLogSeq.mapping}&exploration=${lastLogSeq.exploration}`;
+    const url = `/api/logs?chassis=${lastLogSeq.chassis}&imu=${lastLogSeq.imu}&lidar=${lastLogSeq.lidar}&localization=${lastLogSeq.localization}&navigation=${lastLogSeq.navigation}&mapping=${lastLogSeq.mapping}&exploration=${lastLogSeq.exploration}&coop_mapping=${lastLogSeq.coop_mapping}`;
     const data = await getJson(url);
     updateTerminalLog("chassis", data.logs && data.logs.chassis);
     updateTerminalLog("imu", data.logs && data.logs.imu);
@@ -2253,6 +2417,7 @@ async function pollLogs() {
     updateTerminalLog("navigation", data.logs && data.logs.navigation);
     updateTerminalLog("mapping", data.logs && data.logs.mapping);
     updateTerminalLog("exploration", data.logs && data.logs.exploration);
+    updateTerminalLog("coop_mapping", data.logs && data.logs.coop_mapping);
   } catch (_error) {
     updateTerminalLog("chassis", null);
     updateTerminalLog("imu", null);
@@ -2261,6 +2426,7 @@ async function pollLogs() {
     updateTerminalLog("navigation", null);
     updateTerminalLog("mapping", null);
     updateTerminalLog("exploration", null);
+    updateTerminalLog("coop_mapping", null);
   }
 }
 
@@ -4396,6 +4562,66 @@ function updateMappingStatus(data) {
   }
   sources.appendChild(sourceRow("odom", data.odom));
   updateExplorationDisplay(data);
+
+  // M02/M03 Dual-Robot Cooperative Mapping & Exploration live telemetry + 3D overlays
+  state.mappingVehicles = data.mapping_vehicles || null;
+  state.coopExploreMarkers = Array.isArray(data.coop_explore_markers) ? data.coop_explore_markers : [];
+  updateCoopMappingFleetUi();
+  updateMappingVehicleMarker();
+  updateMappingPath();
+  updateCoopFrontierMarkers();
+
+  const pill = document.getElementById("coopMappingStatusPill");
+  if (pill) {
+    const active = Boolean(data.coop_mapping_running || data.coop_map);
+    pill.textContent = active ? "M02/M03 运行中" : "融合待机";
+    pill.className = `coop-badge ${active ? "is-good" : ""}`;
+  }
+  const cm = data.coop_map;
+  const subEl = document.getElementById("coopSubmapCount");
+  if (subEl) {
+    const sd = cm?.submaps?.diff_drive ?? 0;
+    const sa = cm?.submaps?.ackermann ?? 0;
+    subEl.textContent = `${sd} / ${sa}`;
+  }
+  const loopEl = document.getElementById("coopInterLoops");
+  if (loopEl) loopEl.textContent = cm ? `${cm.inter_loops ?? 0}` : "0";
+  const icpEl = document.getElementById("coopIcpStats");
+  if (icpEl) {
+    if (cm && Number.isFinite(cm.last_rebuild_ms) && cm.last_rebuild_ms > 0) {
+      const fit = Number.isFinite(cm.last_icp_fitness_m2) && cm.last_icp_fitness_m2 > 0
+        ? `${cm.last_icp_fitness_m2.toFixed(3)}m² / ` : "";
+      icpEl.textContent = `${fit}${cm.last_rebuild_ms.toFixed(1)}ms`;
+    } else {
+      icpEl.textContent = "--";
+    }
+  }
+  const ce = data.coop_explore;
+  const frEl = document.getElementById("coopFrontierStats");
+  if (frEl) {
+    frEl.textContent = ce
+      ? `${ce.unified_frontiers ?? 0} / ${ce.exclusive_frontiers ?? 0}`
+      : "0 / 0";
+  }
+  const covEl = document.getElementById("coopCoverageArea");
+  if (covEl) {
+    covEl.textContent = Number.isFinite(ce?.coverage?.total_m2)
+      ? `${ce.coverage.total_m2.toFixed(1)} m²`
+      : "--";
+  }
+  const dupEl = document.getElementById("coopDuplicateRatio");
+  if (dupEl) {
+    dupEl.textContent = Number.isFinite(ce?.coverage?.duplicate_ratio)
+      ? `${(ce.coverage.duplicate_ratio * 100).toFixed(1)}%`
+      : "--";
+  }
+  if (ce?.finished) {
+    const expSt = document.getElementById("explorationStatus");
+    if (expSt) expSt.textContent = "双车协同探索完成";
+  } else if (ce && (ce.unified_frontiers > 0)) {
+    const expSt = document.getElementById("explorationStatus");
+    if (expSt) expSt.textContent = `协同探索中（${ce.unified_frontiers} 前沿）`;
+  }
 }
 
 function updateSaveMapStatus(status) {
@@ -5038,7 +5264,7 @@ function updateMapPanel() {
   const modeSelect = document.getElementById("mapMode");
   const warning = document.getElementById("mapWarning");
   const status = document.getElementById("mapStatus");
-  if (!select || !modeSelect || !warning || !status) return;
+  if (!select || !warning || !status) return;
 
   const payload = state.mapCatalog;
   const maps = payload && Array.isArray(payload.maps) ? payload.maps : [];
@@ -5077,7 +5303,7 @@ function updateMapPanel() {
   warning.textContent = warningText;
 
   const savedMode = selection?.localization_global_only ? "global" : (selection?.mode || "auto");
-  modeSelect.value = savedMode;
+  if (modeSelect) modeSelect.value = savedMode;
 
   let statusMessage = "";
   let statusIsError = false;
@@ -5301,7 +5527,7 @@ async function toggleAutoRelocalization() {
 // only returns lines with seq > this, so polling is incremental. 0 means
 // "nothing yet" and makes the server return the current full buffer, which we
 // replace into the element (first render / reconnect).
-const lastLogSeq = { chassis: 0, imu: 0, lidar: 0, localization: 0, navigation: 0, mapping: 0, exploration: 0 };
+const lastLogSeq = { chassis: 0, imu: 0, lidar: 0, localization: 0, navigation: 0, mapping: 0, exploration: 0, coop_mapping: 0 };
 
 function updateTerminalLog(target, summary) {
   const stateElements = document.querySelectorAll(`[data-log-state="${target}"]`);
@@ -7175,6 +7401,7 @@ function setTab(tab) {
   mappingExplorationPathGroup.visible = tab === "mapping";
   mappingWaypointGroup.visible = tab === "mapping";
   mappingVehicleGroup.visible = tab === "mapping";
+  mappingCoopFrontierGroup.visible = tab === "mapping";
   updatePerceptionWindow();
 
   const viewChanged =
@@ -7491,10 +7718,27 @@ function attachEvents() {
   });
   window.addEventListener("resize", noteLayoutResize);
   document.getElementById("mappingRobotSelect")?.addEventListener("change", () => {
-    clearMappingSceneState();
-    syncUnifiedMappingTargets({ vehicles: state.coopVehicles || {}, active_mapping_robot: "" });
+    syncUnifiedMappingTargets({ vehicles: state.coopVehicles || {} });
   });
-  document.getElementById("vehicleSelect").addEventListener("change", (event) => {
+  document.getElementById("coopMappingAllToggle")?.addEventListener("click", () => {
+    void runCoopMappingAction("all", "mapping", state.mappingRunning ? "stop" : "start");
+  });
+  document.getElementById("coopExploreAllToggle")?.addEventListener("click", () => {
+    void runCoopMappingAction("all", "exploration", state.explorationRunning ? "stop" : "start");
+  });
+  document.querySelectorAll("[data-coop-map-robot][data-coop-map-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const robot = btn.getAttribute("data-coop-map-robot");
+      const target = btn.getAttribute("data-coop-map-target");
+      const running = btn.classList.contains("is-running");
+      void runCoopMappingAction(robot, target, running ? "stop" : "start");
+    });
+  });
+  document.getElementById("coopFrontierMarkersLayer")?.addEventListener("change", (event) => {
+    state.showCoopFrontierMarkers = event.target.checked;
+    updateCoopFrontierMarkers();
+  });
+  document.getElementById("vehicleSelect")?.addEventListener("change", (event) => {
     void selectVehicle(event.target.value);
   });
   document.getElementById("tab3dMap").addEventListener("click", () => setTab("3d"));
@@ -7680,6 +7924,7 @@ function attachEvents() {
       "perceptionWindowLayer",
       "simSceneLayer",
       "mappingPathLayer",
+      "coopFrontierMarkersLayer",
       "explorationPathsLayer",
       "explorationWaypointLayer",
       "mappingVehicleLayer",
@@ -7726,9 +7971,9 @@ function attachEvents() {
     button.addEventListener("click", () => toggleManagedTarget(button.dataset.managedTarget))
   );
   document.getElementById("mapSelect").addEventListener("change", (event) => selectMap(event.target.value));
-  document.getElementById("mapMode").addEventListener("change", (event) => selectMapMode(event.target.value));
-  document.getElementById("navigationPlanner").addEventListener("change", (event) => selectNavigationPlanner(event.target.value));
-  document.getElementById("autoRelocalizationToggle").addEventListener("click", () => toggleAutoRelocalization());
+  document.getElementById("mapMode")?.addEventListener("change", (event) => selectMapMode(event.target.value));
+  document.getElementById("navigationPlanner")?.addEventListener("change", (event) => selectNavigationPlanner(event.target.value));
+  document.getElementById("autoRelocalizationToggle")?.addEventListener("click", () => toggleAutoRelocalization());
   document.getElementById("refreshMaps").addEventListener("click", () => refreshMaps(true));
   document.getElementById("sidebarToggle").addEventListener("click", toggleSidebar);
   attachGlassStrengthControl();
@@ -7939,7 +8184,7 @@ function start() {
   setSidebarCollapsed(false);
   setInterval(pollState, 1000);
   setInterval(pollDualVehiclePoses, 200);
-  setInterval(pollMappingState, 1000);
+  setInterval(pollMappingState, 600);
   setInterval(pollLogs, 1000);
   setInterval(pollDiagnostics, 1000);
   setInterval(heartbeatViewer, 3000);

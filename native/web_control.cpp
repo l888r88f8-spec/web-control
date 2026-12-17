@@ -43,7 +43,6 @@ namespace fs = std::filesystem;
 using nlohmann::json;
 using namespace std::chrono_literals;
 using GetParameters = rcl_interfaces::srv::GetParameters;
-enum class Vehicle { differential, ackermann, dual, none };
 
 std::string find_offline_grid_builder()
 {
@@ -140,10 +139,15 @@ void configure_save_map_client(
   bool supports_tiled_map, const std::string & export_grid_map_topic)
 {
   const auto client = node.create_client<Service>(service);
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr export_grid_pub;
+  std::vector<rclcpp::Publisher<std_msgs::msg::String>::SharedPtr> export_grid_pubs;
   if (!export_grid_map_topic.empty()) {
-    export_grid_pub = node.create_publisher<std_msgs::msg::String>(
-      export_grid_map_topic, rclcpp::QoS(10).reliable());
+    export_grid_pubs.push_back(node.create_publisher<std_msgs::msg::String>(
+      export_grid_map_topic, rclcpp::QoS(10).reliable()));
+  }
+  const std::string fallback_export_topic = "/ackermann/grid_global_planner/export_grid_map";
+  if (export_grid_map_topic != fallback_export_topic) {
+    export_grid_pubs.push_back(node.create_publisher<std_msgs::msg::String>(
+      fallback_export_topic, rclcpp::QoS(10).reliable()));
   }
   const auto logger = node.get_logger();
   config.save_map_available = [client]() {
@@ -153,7 +157,7 @@ void configure_save_map_client(
       }
       return ready;
     };
-  config.save_map = [client, supports_tiled_map, export_grid_pub, logger](
+  config.save_map = [client, supports_tiled_map, export_grid_pubs, logger](
     const SaveMapRequest & data, CatalogConfig::SaveMapCompletion done)
     {
       if (!client->service_is_ready()) {
@@ -167,7 +171,7 @@ void configure_save_map_client(
       request->save_tiled_map = supports_tiled_map && data.save_tiled_map;
       const std::string destination = data.destination;
       client->async_send_request(request,
-        [done = std::move(done), export_grid_pub, logger, destination](
+        [done = std::move(done), export_grid_pubs, logger, destination](
           typename rclcpp::Client<Service>::SharedFuture future) {
           try {
             const auto reply = future.get();
@@ -178,27 +182,31 @@ void configure_save_map_client(
             }
 
             const fs::path grid_bin_path = fs::path(destination) / "GridMap.bin";
+            const fs::path grid_mesh_path = fs::path(destination) / "GridMapMesh.wcb1";
             std::error_code ec;
             const bool existed_before = fs::is_regular_file(grid_bin_path, ec);
             const auto mtime_before = existed_before ?
               fs::last_write_time(grid_bin_path, ec) : fs::file_time_type{};
 
-            const bool triggered_online =
-              export_grid_pub && export_grid_pub->get_subscription_count() > 0;
-            if (triggered_online) {
-              std_msgs::msg::String export_msg;
-              export_msg.data = grid_bin_path.string();
-              export_grid_pub->publish(export_msg);
-              RCLCPP_INFO(
-                logger, "Triggered online GridMap export to %s",
-                export_msg.data.c_str());
+            bool triggered_online = false;
+            for (const auto & pub : export_grid_pubs) {
+              if (pub && pub->get_subscription_count() > 0) {
+                std_msgs::msg::String export_msg;
+                export_msg.data = grid_bin_path.string();
+                pub->publish(export_msg);
+                RCLCPP_INFO(
+                  logger, "Triggered online GridMap export to %s via %s",
+                  export_msg.data.c_str(), pub->get_topic_name());
+                triggered_online = true;
+                break;
+              }
             }
 
-            // Wait off the ROS executor thread until GridMap.bin is written on
-            // disk, falling back to offline build_offline_grid_map whenever
+            // Wait off the ROS executor thread until GridMap.bin and GridMapMesh.wcb1
+            // are written on disk, falling back to offline build_offline_grid_map whenever
             // grid_global_planner is not running or times out.
             std::thread(
-              [done, logger, destination, grid_bin_path,
+              [done, logger, destination, grid_bin_path, grid_mesh_path,
               existed_before, mtime_before, triggered_online,
               message = std::move(message)]() mutable {
                 auto append_note = [&](const std::string & note) {
@@ -211,28 +219,43 @@ void configure_save_map_client(
                 bool grid_ready = false;
                 if (triggered_online) {
                   const auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(6);
+                    std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                  std::uintmax_t prev_bin = 0;
+                  std::uintmax_t prev_mesh = 0;
+                  int stable = 0;
                   while (std::chrono::steady_clock::now() < deadline) {
                     std::error_code check_ec;
-                    if (fs::is_regular_file(grid_bin_path, check_ec) &&
-                      fs::file_size(grid_bin_path, check_ec) > 0)
-                    {
+                    const bool has_bin = fs::is_regular_file(grid_bin_path, check_ec) &&
+                      fs::file_size(grid_bin_path, check_ec) > 0;
+                    const bool has_mesh = fs::is_regular_file(grid_mesh_path, check_ec) &&
+                      fs::file_size(grid_mesh_path, check_ec) > 0;
+                    if (has_bin && has_mesh) {
                       const auto mtime_now = fs::last_write_time(grid_bin_path, check_ec);
                       if (!check_ec && (!existed_before || mtime_now > mtime_before)) {
-                        grid_ready = true;
-                        break;
+                        const auto bin_sz = fs::file_size(grid_bin_path, check_ec);
+                        const auto mesh_sz = fs::file_size(grid_mesh_path, check_ec);
+                        if (bin_sz == prev_bin && mesh_sz == prev_mesh) {
+                          if (++stable >= 2) {
+                            grid_ready = true;
+                            break;
+                          }
+                        } else {
+                          stable = 0;
+                          prev_bin = bin_sz;
+                          prev_mesh = mesh_sz;
+                        }
                       }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
                   }
                   if (grid_ready) {
-                    append_note("GridMap.bin exported");
+                    append_note("GridMap.bin + GridMapMesh.wcb1 exported");
                     done(true, std::move(message));
                     return;
                   }
                   RCLCPP_WARN(
                     logger,
-                    "Online GridMap.bin export to %s timed out; falling back to offline builder.",
+                    "Online GridMap export to %s timed out; falling back to offline builder.",
                     grid_bin_path.c_str());
                 }
 
@@ -256,79 +279,21 @@ void configure_save_map_client(
     };
 }
 
-std::string vehicle_name(Vehicle vehicle)
-{
-  if (vehicle == Vehicle::dual) {
-    return "dual";
-  }
-  return vehicle == Vehicle::ackermann ? "ackermann" : "diff_drive";
-}
-
-rclcpp::NodeOptions vehicle_options(Vehicle vehicle)
+rclcpp::NodeOptions unified_fleet_options()
 {
   rclcpp::NodeOptions options;
-  if (vehicle == Vehicle::ackermann) {
-    options.append_parameter_override("base_frame", std::string("ackermann/base_link"));
-    options.append_parameter_override("mapping_base_frame", std::string("ackermann/base_link"));
-    options.append_parameter_override("global_map_topic", std::string("/ackermann/localization/global_map"));
-    options.append_parameter_override("local_map_topic", std::string("/ackermann/localization/local_map"));
-    options.append_parameter_override("current_lidar_topic", std::string("/ackermann/localization/current_lidar"));
-    options.append_parameter_override("mapcloud_topic", std::string("/ackermann/mapcloud"));
-    options.append_parameter_override("mapground_topic", std::string("/ackermann/mapground"));
-    options.append_parameter_override("grid_terrain_topic", std::string("/ackermann/grid_global_planner/terrain"));
-    options.append_parameter_override("planner_readiness_topic", std::string("/ackermann/navigation/planner_readiness"));
-    options.append_parameter_override("obstacle_topic", std::string("/ackermann/local_grid/obstacle_cloud"));
-    options.append_parameter_override("gpu_ground_topic", std::string("/ackermann/local_grid/ground_cloud"));
-    options.append_parameter_override("odom_topic", std::string("/ackermann/localization/odometry"));
-    options.append_parameter_override("mapping_global_map_topic", std::string("/ackermann/pgo/global_map"));
-    options.append_parameter_override("mapping_ground_topic", std::string("/ackermann/pgo/ground_map"));
-    options.append_parameter_override("mapping_path_topic", std::string("/ackermann/pgo/map_path"));
-    options.append_parameter_override("mapping_odom_topic", std::string("/ackermann/pgo/map_odom"));
-    options.append_parameter_override("exploration_frontier_topic", std::string("/ackermann/uncovered_frontier_cloud"));
-    options.append_parameter_override("exploration_terrain_topic", std::string("/ackermann/terrain_map"));
-    options.append_parameter_override("exploration_grid_terrain_topic", std::string("/ackermann/grid_global_planner/terrain"));
-    options.append_parameter_override("exploration_obstacle_topic", std::string("/ackermann/local_grid/obstacle_cloud"));
-    options.append_parameter_override("exploration_gpu_ground_topic", std::string("/ackermann/local_grid/ground_cloud"));
-    options.append_parameter_override("exploration_local_path_topic", std::string("/ackermann/local_path"));
-    options.append_parameter_override("exploration_global_path_topic", std::string("/ackermann/global_path"));
-    options.append_parameter_override("exploration_waypoint_topic", std::string("/ackermann/way_point"));
-    options.append_parameter_override("exploration_finish_topic", std::string("/ackermann/exploration_finish"));
-    options.append_parameter_override("initialpose_topic", std::string("/ackermann/initialpose"));
-    options.append_parameter_override("goal_topic", std::string("/ackermann/goal_pose_3d"));
-    options.append_parameter_override("action_status_topic", std::string("/ackermann/p2p_move_base/_action/status"));
-    options.append_parameter_override("cancel_goal_service", std::string("/ackermann/p2p_move_base/_action/cancel_goal"));
-    options.append_parameter_override("perception_window_service", std::string("/ackermann/local_planner/get_parameters"));
-    options.append_parameter_override("path_topics", std::string("/ackermann/global_path"));
-    options.append_parameter_override("trajectory_topic", std::string("/ackermann/best_trajectory"));
-    options.append_parameter_override("probe_trajectory_topic", std::string("/ackermann/best_trajectory_probe"));
-    options.append_parameter_override("localization_launch_args", std::string("robot:=ackermann"));
-    options.append_parameter_override("navigation_launch_args", std::string("namespace:=ackermann"));
-    options.append_parameter_override("mapping_launch_args", std::string("robot:=ackermann use_rviz:=false"));
-    options.append_parameter_override("save_map_service", std::string("/ackermann/pgo/save_map_options"));
-    options.append_parameter_override("export_grid_map_topic", std::string("/ackermann/grid_global_planner/export_grid_map"));
-    options.append_parameter_override("exploration_launch_args", std::string("robot:=ackermann use_rviz:=false"));
-    options.append_parameter_override("chassis_launch_args", std::string("robot:=ackermann"));
-    options.append_parameter_override("teleop_cmd_vel_topic", std::string("/ackermann/cmd_vel"));
-    options.append_parameter_override("diagnostics_imu_topic", std::string("/ackermann/imu/data"));
-    options.append_parameter_override("diagnostics_lidar_topic", std::string("/ackermann/lidar/points"));
-    options.append_parameter_override("diagnostics_lidar_stats_topic",
-      std::string("/ackermann/lidar/points/statistics"));
-    options.append_parameter_override("diagnostics_chassis_odom_topic", std::string("/ackermann/odom"));
+  // Unified distributed fleet mode: blank single-vehicle navigation/localization topics
+  // (managed per-vehicle inside DualControl) and keep mapping_*/exploration_* for the
+  // unified M02/M03 Cooperative Mapping/Exploration tab.
+  for (const auto * parameter : {"global_map_topic", "local_map_topic", "current_lidar_topic",
+      "mapcloud_topic", "mapground_topic", "obstacle_topic", "grid_terrain_topic",
+      "gpu_ground_topic", "odom_topic", "path_topics",
+      "probe_trajectory_topic"})
+  {
+    options.append_parameter_override(parameter, std::string{});
   }
-  if (vehicle == Vehicle::dual) {
-    // Keep mapping_*, exploration_*, and trajectory_topic (/best_trajectory) subscribed for
-    // the unified Mapping/Exploration tab; blank only legacy root-namespace single-vehicle
-    // localization/navigation topics.
-    for (const auto * parameter : {"global_map_topic", "local_map_topic", "current_lidar_topic",
-        "mapcloud_topic", "mapground_topic", "obstacle_topic", "grid_terrain_topic",
-        "gpu_ground_topic", "odom_topic", "path_topics",
-        "probe_trajectory_topic"})
-    {
-      options.append_parameter_override(parameter, std::string{});
-    }
-    options.append_parameter_override("diagnostics_imu_topic", std::string("/web_control/unused_imu"));
-    options.append_parameter_override("teleop_cmd_vel_topic", std::string("/web_control/unused_cmd_vel"));
-  }
+  options.append_parameter_override("diagnostics_imu_topic", std::string("/web_control/unused_imu"));
+  options.append_parameter_override("teleop_cmd_vel_topic", std::string("/web_control/unused_cmd_vel"));
   return options;
 }
 
@@ -587,11 +552,10 @@ std::int64_t integer_query(const Query & query, const std::string & key, std::in
 class WebControlNative final : public rclcpp::Node
 {
 public:
-  WebControlNative(Vehicle vehicle, bool require_vehicle_session)
-  : Node("web_control", vehicle_options(vehicle)), vehicle_(vehicle),
+  WebControlNative()
+  : Node("web_control", unified_fleet_options()),
     vehicle_session_(std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())),
-    require_vehicle_session_(require_vehicle_session),
-    tf_(*this), scene_(*this, tf_), robot_(*this, vehicle == Vehicle::ackermann)
+    tf_(*this), scene_(*this, tf_), robot_(*this, false)
   {
     const auto host = declare_parameter<std::string>("host", "0.0.0.0");
     const auto port = declare_parameter<int>("port", 8080);
@@ -608,31 +572,14 @@ public:
       launch.file = declare_parameter(name + "_launch_file", launch.file);
       launch.args = declare_parameter(name + "_launch_args", launch.args);
     }
-    const auto & mapping_launch = managed_config.launches.at("mapping");
-    mapping_supports_tiled_map_ = mapping_launch.package != "pgo" ||
-      mapping_launch.file != "hesai_mapping.launch.py";
-    const auto & localization_launch = managed_config.launches.at("localization");
-    localization_global_only_ = localization_launch.package == "localizer" &&
-      localization_launch.file == "hesai_localization.launch.py";
-    vehicle_switch_available_ = !mapping_supports_tiled_map_ && localization_global_only_;
-    const auto & navigation_launch = managed_config.launches.at("navigation");
-    vehicle_navigation_ = navigation_launch.package == "p2p_move_base" &&
-      navigation_launch.file == "p2p_move_base_navigation.launch.py";
-    vehicle_switch_available_ = vehicle_switch_available_ && vehicle_navigation_;
-    const auto & exploration_launch = managed_config.launches.at("exploration");
-    const bool is_vehicle_exploration_launch =
-      (exploration_launch.package == "multilayer_exploration" &&
-       exploration_launch.file == "multilayer_exploration.launch.py") ||
-      (exploration_launch.package == "tare_exploration" &&
-       exploration_launch.file == "tare_exploration.launch.py");
-    vehicle_exploration_ = is_vehicle_exploration_launch && !mapping_supports_tiled_map_;
+    mapping_supports_tiled_map_ = false;
+    localization_global_only_ = true;
     managed_config.max_lines = static_cast<std::size_t>(
       std::max<std::int64_t>(1, declare_parameter("managed_log_lines", 400)));
     managed_config.log_directory = managed_log_directory(
       declare_parameter<std::string>("managed_log_dir", ""));
     const auto save_map_service = declare_parameter<std::string>(
-      "save_map_service", mapping_launch.package == "pgo" ?
-      "/diff_drive/pgo/save_map_options" : "/lio_sam/save_map_options");
+      "save_map_service", "/coop_map/save_maps");
     const auto export_grid_map_topic = declare_parameter<std::string>(
       "export_grid_map_topic", "/diff_drive/grid_global_planner/export_grid_map");
     CatalogConfig catalog_config;
@@ -646,17 +593,15 @@ public:
         return CatalogConfig::TopicGraph(topics.begin(), topics.end());
       };
     catalog_config.managed_running = [this](const auto & target) {
-        if (dual_) {
-          return dual_->target_running(target);
+        if (target == "coop_mapping") {
+          return processes_ && processes_->running("coop_mapping");
         }
-        return processes_ && processes_->running(target);
+        return dual_->target_running(target);
       };
     catalog_config.map_selected = [this](const MapSelection & selection, bool has_name) {
         if (has_name) {
           scene_.clear("selection");
-          if (dual_) {
-            dual_->clear_tracks();
-          }
+          dual_->clear_tracks();
           robot_.clear_action_status();
           if (selection.name) {
             robot_.map_selected(*selection.name);
@@ -664,68 +609,50 @@ public:
         }
       };
     if (!save_map_service.empty()) {
-      if (mapping_launch.package == "pgo" ||
-        save_map_service.find("/pgo/save_map_options") != std::string::npos)
-      {
-        configure_save_map_client<interface::srv::SaveMapOptions>(
-          *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
-          export_grid_map_topic);
-      } else {
-#ifdef WEB_CONTROL_HAS_LIO_SAM
-        configure_save_map_client<lio_sam_hesai::srv::SaveMapOptions>(
-          *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
-          export_grid_map_topic);
-#else
-        RCLCPP_WARN(get_logger(), "LIO-SAM map saving is unavailable in this build");
-#endif
-      }
+      configure_save_map_client<interface::srv::SaveMapOptions>(
+        *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
+        export_grid_map_topic);
     }
 
     catalog_ = std::make_unique<Catalog>(std::move(catalog_config));
-    if (vehicle_ == Vehicle::dual) {
-      dual_ = std::make_unique<DualControl>(*this, tf_);
-      scene_.set_active_mapping_robot_provider([this]() {return dual_->active_mapping_robot();});
-    }
+    dual_ = std::make_unique<DualControl>(*this, tf_);
+    scene_.set_active_mapping_robot_provider([this]() {return dual_->active_mapping_robot();});
     diagnostics_ = std::make_unique<Diagnostics>(*this, managed_config.log_directory,
         catalog_->topic_logging_enabled());
     ManagedProcessHooks hooks;
     hooks.now = []() {return wall_time();};
     hooks.map_arguments = [this](const std::string & target) {return launch_arguments(target);};
-    hooks.on_start = [this](const std::string & target) {
-        if (target == "chassis") {
-          diagnostics_->chassis_lifecycle(true);
-        }
-        if (target == "localization") {
-          scene_.clear("localization_start");
-        }
-      };
     hooks.on_exit = [this](const std::string & target) {
-        if (target == "chassis") {
-          diagnostics_->chassis_lifecycle(false);
+        if (target == "coop_mapping") {
+          scene_.clear("mapping");
         }
-        scene_.clear(target);
-        if (target == "navigation") {
-          robot_.navigation_stopped();
-        } else if (target == "localization") {
-          robot_.clear_action_status();
-        }
-      };
-    const auto exploration_extra_args = exploration_launch.args;
-    hooks.launch_override = [this, exploration_extra_args](const std::string & target)
-      -> std::optional<ManagedLaunch>
-      {
-        if (target != "exploration" || !vehicle_exploration_) {
-          return std::nullopt;
-        }
-        const auto mode = catalog_->exploration_planner();
-        if (mode == "tare") {
-          return ManagedLaunch{"tare_exploration", "tare_exploration.launch.py", exploration_extra_args};
-        }
-        return ManagedLaunch{
-          "multilayer_exploration", "multilayer_exploration.launch.py", exploration_extra_args};
       };
     hooks.diagnostics_session = [this]() {return diagnostics_->session();};
     processes_ = std::make_unique<ManagedProcesses>(std::move(managed_config), std::move(hooks));
+    dual_->set_coop_mapping_hook([this](bool ensure_running) {
+      if (!processes_) {
+        return;
+      }
+      if (ensure_running) {
+        if (!processes_->running("coop_mapping")) {
+          try {
+            processes_->start("coop_mapping");
+            RCLCPP_INFO(get_logger(), "Started central M02/M03 coop_mapping stack");
+          } catch (const std::exception & ex) {
+            RCLCPP_ERROR(get_logger(), "Failed to start coop_mapping: %s", ex.what());
+          }
+        }
+      } else {
+        if (processes_->running("coop_mapping")) {
+          try {
+            processes_->stop("coop_mapping");
+            RCLCPP_INFO(get_logger(), "Stopped central M02/M03 coop_mapping stack");
+          } catch (const std::exception & ex) {
+            RCLCPP_ERROR(get_logger(), "Failed to stop coop_mapping: %s", ex.what());
+          }
+        }
+      }
+    });
     configure_perception_window();
     if (preview != 0 || port != 0) {
       const auto chosen_port = preview ? static_cast<std::uint16_t>(preview) : static_cast<std::uint16_t>(port);
@@ -733,7 +660,7 @@ public:
       http_ = std::make_unique<HttpServer>(address, chosen_port,
           [this](HttpRequest request) {return route(std::move(request));},
           std::chrono::duration<double>(get_parameter("teleop_command_timeout").as_double()));
-      RCLCPP_INFO(get_logger(), "Web control serving %s on %s:%u",
+      RCLCPP_INFO(get_logger(), "Web control serving %s on %s:%u (unified fleet mode)",
         static_dir_.c_str(), address.c_str(), chosen_port);
     }
   }
@@ -741,25 +668,14 @@ public:
   const rclcpp::CallbackGroup::SharedPtr & cloud_group() const {return scene_.cloud_group();}
   void attach_dual(rclcpp::Executor & executor)
   {
-    if (dual_) {
-      dual_->attach(executor);
-    }
-  }
-
-  Vehicle requested_vehicle() const
-  {
-    return switch_sent_ ? next_vehicle_.load() : Vehicle::none;
+    dual_->attach(executor);
   }
 
   void stop()
   {
     stopping_ = true;
-    // Fence motion and publish the final zero before waiting for HTTP workers.
-    // The ROS context remains valid until both executors have stopped.
     robot_.shutdown();
-    if (dual_) {
-      dual_->shutdown();
-    }
+    dual_->shutdown();
     http_.reset();
     processes_->shutdown();
     catalog_.reset();
@@ -771,131 +687,20 @@ public:
   }
 
 private:
-  bool target_available(const std::string & target) const
+  json vehicle_status() const
   {
-    if (target == "chassis" || target == "imu" || target == "lidar") {
-      return vehicle_ == Vehicle::differential && !get_parameter("use_sim_time").as_bool();
-    }
-    return target != "exploration" || vehicle_exploration_ || vehicle_ == Vehicle::differential;
-  }
-
-  std::string vehicle_switch_block() const
-  {
-    if (dual_ && dual_->busy()) {
-      return "请先暂停协同任务并等待车辆停止";
-    }
-    if (!vehicle_switch_available_) {
-      return "当前启动配置只支持一辆车";
-    }
-    if (next_vehicle_ != Vehicle::none) {
-      return "正在切换车辆";
-    }
-    for (const auto * target : managed_targets) {
-      if (processes_->running(target)) {
-        return "请先停止正在运行的车辆任务";
-      }
-    }
-    if (catalog_->recording_status().value("running", false) ||
-      catalog_->save_map_status().value("running", false))
-    {
-      return "请等待录制或地图保存结束";
-    }
-    const auto control = robot_.status(std::nullopt).at("navigation_control");
-    const auto phase = control.value("state", std::string{});
-    if (phase == "navigating" || phase == "pausing" || phase == "resuming" || phase == "clearing") {
-      return "请先停止当前导航任务";
-    }
-    return {};
-  }
-
-  json vehicle_status()
-  {
-    if (dual_) {
-      return {{"active", "dual"}, {"unified", true}, {"session", vehicle_session_},
-        {"available", false}, {"blocked_reason", ""},
-        {"unavailable_targets", json::array()}};
-    }
-    const auto blocked = vehicle_switch_block();
-    json unavailable = json::array();
-    for (const auto * target : managed_targets) {
-      if (!target_available(target)) {
-        unavailable.push_back(target);
-      }
-    }
-    return {{"active", vehicle_name(vehicle_)}, {"unified", false}, {"session", vehicle_session_},
-      {"available", blocked.empty()}, {"blocked_reason", blocked},
-      {"unavailable_targets", std::move(unavailable)}};
-  }
-
-  HttpResponse select_vehicle(const json & payload)
-  {
-    const auto requested = payload.value("vehicle", std::string{});
-    if (dual_) {
-      if (requested == "dual" || requested == "unified") {
-        return HttpResponse::json(vehicle_status());
-      }
-      return problem(409, "已统一为分布式车队模式，请在页面内直接选择目标车辆");
-    }
-    if (requested != "diff_drive" && requested != "ackermann" && requested != "dual") {
-      return problem(400, "请选择双轮差速车、阿克曼车或双车协同");
-    }
-    const auto vehicle = requested == "dual" ? Vehicle::dual :
-      requested == "ackermann" ? Vehicle::ackermann : Vehicle::differential;
-    if (vehicle == vehicle_) {
-      return HttpResponse::json(vehicle_status());
-    }
-    const auto blocked = vehicle_switch_block();
-    if (!blocked.empty()) {
-      return problem(409, blocked);
-    }
-    {
-      std::lock_guard<std::mutex> lock(vehicle_command_mutex_);
-      next_vehicle_ = vehicle;
-      robot_.shutdown();
-    }
-    auto response = HttpResponse::json({{"ok", true}, {"vehicle", requested}}, 202);
-    response.on_sent = [this]() {switch_sent_ = true;};
-    return response;
+    return {{"active", "dual"}, {"unified", true}, {"session", vehicle_session_},
+      {"available", false}, {"blocked_reason", ""},
+      {"unavailable_targets", json::array()}};
   }
 
   ManagedLaunchArguments launch_arguments(const std::string & target)
   {
     const auto use_sim = get_parameter("use_sim_time").as_bool() ? "true" : "false";
-    if (target == "mapping" && !mapping_supports_tiled_map_) {
-      return {{"robot", vehicle_name(vehicle_)}, {"use_sim", use_sim}};
+    if (target == "coop_mapping") {
+      return {{"use_sim", use_sim}};
     }
-    if (target == "exploration" && vehicle_exploration_) {
-      return {{"robot", vehicle_name(vehicle_)}, {"use_sim", use_sim}};
-    }
-    if (target != "navigation" && target != "localization") {
-      return {};
-    }
-    const auto selection = catalog_->selection();
-    if (!selection.name || !selection.entry) {
-      throw std::invalid_argument("no valid map selected; choose a map before starting " + target);
-    }
-    if (target == "navigation") {
-      ManagedLaunchArguments arguments{
-        {"map_path", selection.entry->global_map_path.parent_path().string()},
-        {"planner", catalog_->navigation_planner()}};
-      if (vehicle_navigation_) {
-        arguments.emplace_back("robot", vehicle_name(vehicle_));
-        arguments.emplace_back("use_sim", use_sim);
-      }
-      return arguments;
-    }
-    if (localization_global_only_) {
-      return {{"map_path", selection.entry->global_map_path.string()},
-        {"robot", vehicle_name(vehicle_)}, {"use_sim", use_sim}};
-    }
-    if (!selection.effective_mode) {
-      throw std::invalid_argument(selection.mode_message.empty() ?
-        "selected map cannot use the configured loading mode" : selection.mode_message);
-    }
-    const auto path = *selection.effective_mode == "tiled" ?
-      selection.entry->tiled_path.value() : selection.entry->global_map_path;
-    return {{"map_path", path.string()}, {"auto_relocalization",
-        selection.effective_auto_relocalization ? "true" : "false"}};
+    return {};
   }
 
   void configure_perception_window()
@@ -964,48 +769,39 @@ private:
     if (request.path.empty() || request.path.front() != '/') {
       return problem(400, "invalid request path");
     }
-    if (dual_) {
-      if (request.method == "POST" && !request.origin.empty() &&
-        request.origin != "http://" + request.host &&
-        request.origin != "https://" + request.host)
+    if (request.method == "POST" && !request.origin.empty() &&
+      request.origin != "http://" + request.host &&
+      request.origin != "https://" + request.host)
+    {
+      return problem(403, "cross-origin cooperative control request");
+    }
+    const bool controls_coop = request.method == "POST" && request.path != "/api/viewer";
+    if (controls_coop && !request.vehicle_session.empty() &&
+      request.vehicle_session != vehicle_session_)
+    {
+      return problem(409, "会话已过期，请刷新页面");
+    }
+    if (request.path == "/api/managed/start" || request.path == "/api/managed/stop") {
+      return problem(409, "已统一为车队协同模式，请通过 /api/coop/process 启停");
+    }
+    if (request.method == "POST" && request.path == "/api/maps/select" &&
+      (dual_->map_in_use() || dual_->busy()))
+    {
+      return problem(409, "请先停止车辆定位、导航、建图与探索，再更换地图");
+    }
+    if (auto response = dual_->route(request, catalog_->selection())) {
+      if (request.method == "POST" && request.path == "/api/coop/process" &&
+        response->status == 200 && request.body.is_object())
       {
-        return problem(403, "cross-origin cooperative control request");
-      }
-      const bool controls_coop = request.method == "POST" && request.path != "/api/viewer";
-      if (controls_coop && (next_vehicle_ != Vehicle::none ||
-        (require_vehicle_session_ && request.vehicle_session.empty()) ||
-        (!request.vehicle_session.empty() && request.vehicle_session != vehicle_session_)))
-      {
-        return problem(409, "车辆已切换，请刷新页面");
-      }
-      if (request.path == "/api/managed/start" || request.path == "/api/managed/stop") {
-        return problem(409, "统一车队模式请通过车端进程代理 (/api/coop/process) 启停");
-      }
-      if (request.method == "POST" && request.path == "/api/maps/select" &&
-        (dual_->map_in_use() || dual_->busy()))
-      {
-        return problem(409, "请先停止车辆定位、导航、建图与探索，再更换地图");
-      }
-      if (auto response = dual_->route(request, catalog_->selection())) {
-        if (request.method == "POST" && request.path == "/api/coop/process" &&
-          response->status == 200 && request.body.is_object())
-        {
-          const auto robot = request.body.value("robot", std::string{});
-          const auto target = request.body.value("target", std::string{});
-          const auto action = request.body.value("action", std::string{});
-          if (target == "mapping") {
-            if ((action == "start" || action == "restart") && !robot.empty()) {
-              scene_.set_mapping_base_frame(robot + "/base_link");
-            }
-            if (action == "start" || action == "restart" || action == "stop") {
-              scene_.clear("mapping");
-            }
-          } else if (target == "exploration" && (action == "stop" || action == "restart")) {
-            scene_.clear("exploration");
-          }
+        const auto target = request.body.value("target", std::string{});
+        const auto action = request.body.value("action", std::string{});
+        if (target == "mapping" && action == "stop" && !dual_->target_running("mapping")) {
+          scene_.clear("mapping");
+        } else if (target == "exploration" && (action == "stop" || action == "restart")) {
+          scene_.clear("exploration");
         }
-        return std::move(*response);
       }
+      return std::move(*response);
     }
     if (auto response = scene_.route(request)) {
       return std::move(*response);
@@ -1030,10 +826,8 @@ private:
         response["vehicle"] = vehicle_status();
         const auto selected = catalog_->selection().name;
         response["selected_map"] = selected.value_or("");
-        if (dual_) {
-          response.update(dual_->state(query_value(request.query, "robot"), selected));
-          response["coop_map"] = selected.value_or("");
-        }
+        response.update(dual_->state(query_value(request.query, "robot"), selected));
+        response["coop_map"] = selected.value_or("");
         std::lock_guard<std::mutex> lock(perception_mutex_);
         response["perception_window"] = perception_;
         return HttpResponse::json(std::move(response));
@@ -1043,12 +837,12 @@ private:
         response["save_map"] = catalog_->save_map_status();
         response["save_map"]["supports_tiled_map"] = mapping_supports_tiled_map_;
         response["recording"] = catalog_->recording_status();
-        response["mapping_running"] = dual_ ? dual_->target_running("mapping") :
-          (processes_ && processes_->running("mapping"));
-        response["active_mapping_robot"] = dual_ ? dual_->active_mapping_robot() : vehicle_name(vehicle_);
-        response["exploration"]["running"] = dual_ ? dual_->target_running("exploration") :
-          (processes_ && processes_->running("exploration"));
+        response["mapping_running"] = dual_->target_running("mapping");
+        response["coop_mapping_running"] = processes_ && processes_->running("coop_mapping");
+        response["active_mapping_robot"] = dual_->active_mapping_robot();
+        response["exploration"]["running"] = dual_->target_running("exploration");
         response["exploration_planner"] = catalog_->exploration_planner();
+        response.update(dual_->mapping_state());
         return HttpResponse::json(std::move(response));
       }
       if (path == "/api/tf") {
@@ -1070,28 +864,9 @@ private:
       if (!request.body.is_object()) {
         throw std::invalid_argument("request must be a JSON object");
       }
-      const auto stale_vehicle = [&]() {
-          const bool controls_vehicle = path == "/api/teleop" || path == "/api/goal" ||
-            path == "/api/initialpose" || path == "/api/navigation/resume" ||
-            path == "/api/managed/start";
-          return next_vehicle_ != Vehicle::none ||
-                 (controls_vehicle && require_vehicle_session_ && request.vehicle_session.empty()) ||
-                 (!request.vehicle_session.empty() && request.vehicle_session != vehicle_session_);
-        };
-      if (path == "/api/teleop") {
-        std::lock_guard<std::mutex> lock(vehicle_command_mutex_);
-        if (stale_vehicle()) {
-          return problem(409, "车辆已切换，请刷新页面");
-        }
-        const auto response = robot_.route(path, request.body, std::nullopt);
-        return HttpResponse::json(response->body, response->status);
-      }
       std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-      if (stale_vehicle()) {
-        return problem(409, "车辆已切换，请刷新页面");
-      }
       if (path == "/api/vehicle") {
-        return select_vehicle(request.body);
+        return HttpResponse::json(vehicle_status());
       }
       if (path == "/api/diagnostics/logging") {
         bool enabled;
@@ -1105,32 +880,8 @@ private:
         response["message"] = enabled ? "topic logging enabled" : "topic logging disabled";
         return HttpResponse::json(std::move(response));
       }
-      if (path == "/api/managed/start" || path == "/api/managed/stop") {
-        const auto target = request.body.value("target", std::string());
-        if (path == "/api/managed/stop") {
-          return HttpResponse::json(processes_->stop(target));
-        }
-        if (target == "all") {
-          for (const auto * name : managed_targets) {
-            if (target_available(name)) {
-              processes_->start(name);
-            }
-          }
-          return HttpResponse::json({{"ok", true}, {"message", "Starting available vehicle tasks"}});
-        }
-        if (!target_available(target)) {
-          return problem(409, "当前车辆配置无法从 Web 启动此任务");
-        }
-        return HttpResponse::json(processes_->start(target));
-      }
-      if (path == "/api/viewer" || path == "/api/initialpose") {
+      if (path == "/api/viewer") {
         if (auto response = robot_.route(path, request.body, std::nullopt)) {
-          return HttpResponse::json(std::move(response->body), response->status);
-        }
-      } else if (path == "/api/goal" || path == "/api/navigation/pause" ||
-        path == "/api/navigation/resume" || path == "/api/navigation/clear")
-      {
-        if (auto response = robot_.route(path, request.body, catalog_->selection().name)) {
           return HttpResponse::json(std::move(response->body), response->status);
         }
       }
@@ -1188,11 +939,7 @@ private:
     return problem(404, "unknown endpoint");
   }
 
-  const Vehicle vehicle_;
   const std::string vehicle_session_;
-  const bool require_vehicle_session_;
-  std::atomic<Vehicle> next_vehicle_{Vehicle::none};
-  std::atomic_bool switch_sent_{false};
   TfTree tf_;
   Scene scene_;
   std::atomic_bool stopping_{false};
@@ -1201,15 +948,11 @@ private:
   SystemStatus system_;
   fs::path static_dir_;
   std::mutex lifecycle_mutex_;
-  std::mutex vehicle_command_mutex_;
   std::mutex perception_mutex_;
   json perception_{{"available", false}, {"updated", 0.0}};
   bool perception_pending_ = false;
-  bool mapping_supports_tiled_map_ = true;
-  bool localization_global_only_ = false;
-  bool vehicle_switch_available_ = false;
-  bool vehicle_navigation_ = false;
-  bool vehicle_exploration_ = false;
+  bool mapping_supports_tiled_map_ = false;
+  bool localization_global_only_ = true;
   rclcpp::Client<GetParameters>::SharedPtr perception_client_;
   rclcpp::TimerBase::SharedPtr perception_timer_;
   std::unique_ptr<Catalog> catalog_;
@@ -1217,9 +960,10 @@ private:
   std::unique_ptr<ManagedProcesses> processes_;
   std::unique_ptr<HttpServer> http_;
 };
-std::pair<Vehicle, bool> run_vehicle(Vehicle vehicle, bool switched, const sigset_t & signals)
+
+bool run_unified_fleet(const sigset_t & signals)
 {
-  auto node = std::make_shared<WebControlNative>(vehicle, switched);
+  auto node = std::make_shared<WebControlNative>();
   rclcpp::executors::MultiThreadedExecutor state_executor(rclcpp::ExecutorOptions(), 2);
   rclcpp::executors::SingleThreadedExecutor cloud_executor;
   state_executor.add_node(node);
@@ -1239,7 +983,6 @@ std::pair<Vehicle, bool> run_vehicle(Vehicle vehicle, bool switched, const sigse
     };
   std::thread state_thread;
   std::thread cloud_thread;
-  Vehicle next = Vehicle::none;
   try {
     state_thread = std::thread([&]() {spin(state_executor);});
     cloud_thread = std::thread([&]() {spin(cloud_executor);});
@@ -1250,10 +993,6 @@ std::pair<Vehicle, bool> run_vehicle(Vehicle vehicle, bool switched, const sigse
       }
       if (errno != EAGAIN && errno != EINTR) {
         throw std::runtime_error("shutdown signal wait failed");
-      }
-      next = node->requested_vehicle();
-      if (next != Vehicle::none) {
-        break;
       }
     }
   } catch (const std::exception & error) {
@@ -1281,7 +1020,7 @@ std::pair<Vehicle, bool> run_vehicle(Vehicle vehicle, bool switched, const sigse
     cloud_thread.join();
   }
   node->finish_diagnostics();
-  return {next, executor_failed.load()};
+  return executor_failed.load();
 }
 }  // namespace
 }  // namespace web_control
@@ -1297,19 +1036,7 @@ int main(int argc, char ** argv) try
   }
 
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
-  // Unified distributed fleet mode: all vehicle processes run on each board's
-  // process_agent and all motion commands arbitrate through motion_guard.
-  auto vehicle = web_control::Vehicle::dual;
-  const auto app_args = rclcpp::remove_ros_arguments(argc, argv);
-  if (std::find(app_args.begin(), app_args.end(), "--legacy-single") != app_args.end()) {
-    vehicle = web_control::Vehicle::differential;
-  }
-  bool failed = false;
-  bool switched = false;
-  while (vehicle != web_control::Vehicle::none && !failed && rclcpp::ok()) {
-    std::tie(vehicle, failed) = web_control::run_vehicle(vehicle, switched, signals);
-    switched = true;
-  }
+  const bool failed = web_control::run_unified_fleet(signals);
   rclcpp::shutdown();
   return failed ? 1 : 0;
 }
