@@ -63,7 +63,7 @@ web_control:
     mapping_launch_file: "hesai_mapping.launch.py"
     mapping_launch_args: "robot:=diff_drive use_rviz:=false"
     save_map_service: "/coop_map/save_maps"
-    export_grid_map_topic: "/diff_drive/grid_global_planner/export_grid_map"
+    export_grid_map_topic: "/ackermann/grid_global_planner/export_grid_map"
     coop_mapping_launch_package: "dddmr_coop_navigation"
     coop_mapping_launch_file: "coop_exploration.launch.py"
     coop_mapping_launch_args: "mapping_group:=G3"

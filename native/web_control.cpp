@@ -144,10 +144,14 @@ void configure_save_map_client(
     export_grid_pubs.push_back(node.create_publisher<std_msgs::msg::String>(
       export_grid_map_topic, rclcpp::QoS(10).reliable()));
   }
-  const std::string fallback_export_topic = "/ackermann/grid_global_planner/export_grid_map";
-  if (export_grid_map_topic != fallback_export_topic) {
-    export_grid_pubs.push_back(node.create_publisher<std_msgs::msg::String>(
-      fallback_export_topic, rclcpp::QoS(10).reliable()));
+  for (const std::string & fallback_topic :
+    {std::string("/ackermann/grid_global_planner/export_grid_map"),
+     std::string("/diff_drive/grid_global_planner/export_grid_map")})
+  {
+    if (export_grid_map_topic != fallback_topic) {
+      export_grid_pubs.push_back(node.create_publisher<std_msgs::msg::String>(
+        fallback_topic, rclcpp::QoS(10).reliable()));
+    }
   }
   const auto logger = node.get_logger();
   config.save_map_available = [client]() {
@@ -581,7 +585,7 @@ public:
     const auto save_map_service = declare_parameter<std::string>(
       "save_map_service", "/coop_map/save_maps");
     const auto export_grid_map_topic = declare_parameter<std::string>(
-      "export_grid_map_topic", "/diff_drive/grid_global_planner/export_grid_map");
+      "export_grid_map_topic", "/ackermann/grid_global_planner/export_grid_map");
     CatalogConfig catalog_config;
     catalog_config.clock = []() {return wall_time();};
     catalog_config.recording_root = declare_parameter<std::string>("recording_root", "/");
