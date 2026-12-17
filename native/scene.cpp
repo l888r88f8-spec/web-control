@@ -335,7 +335,7 @@ void Scene::add_pose(const std::string & layer, const std::string & topic)
         if (provider) {
           const auto active_robot = provider();
           if (!active_robot.empty()) {
-            vehicle_frame = active_robot + "/mapping_base_link";
+            vehicle_frame = active_robot + "/base_link";
           }
         }
       } else {
@@ -344,7 +344,9 @@ void Scene::add_pose(const std::string & layer, const std::string & topic)
       const double msg_stamp =
         static_cast<double>(message->header.stamp.sec) +
         static_cast<double>(message->header.stamp.nanosec) * 1e-9;
-      if (const auto base = tf_.lookup_transform(map_frame_, vehicle_frame)) {
+      const std::string & lookup_parent =
+        (key.second == "mapping" && !frame->frame_id.empty()) ? frame->frame_id : map_frame_;
+      if (const auto base = tf_.lookup_transform(lookup_parent, vehicle_frame)) {
         const double tf_stamp =
           static_cast<double>(base->header.stamp.sec) +
           static_cast<double>(base->header.stamp.nanosec) * 1e-9;

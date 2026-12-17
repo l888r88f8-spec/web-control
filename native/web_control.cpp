@@ -269,7 +269,45 @@ rclcpp::NodeOptions vehicle_options(Vehicle vehicle)
   rclcpp::NodeOptions options;
   if (vehicle == Vehicle::ackermann) {
     options.append_parameter_override("base_frame", std::string("ackermann/base_link"));
-    options.append_parameter_override("mapping_base_frame", std::string("ackermann/mapping_base_link"));
+    options.append_parameter_override("mapping_base_frame", std::string("ackermann/base_link"));
+    options.append_parameter_override("global_map_topic", std::string("/ackermann/localization/global_map"));
+    options.append_parameter_override("local_map_topic", std::string("/ackermann/localization/local_map"));
+    options.append_parameter_override("current_lidar_topic", std::string("/ackermann/localization/current_lidar"));
+    options.append_parameter_override("mapcloud_topic", std::string("/ackermann/mapcloud"));
+    options.append_parameter_override("mapground_topic", std::string("/ackermann/mapground"));
+    options.append_parameter_override("grid_terrain_topic", std::string("/ackermann/grid_global_planner/terrain"));
+    options.append_parameter_override("planner_readiness_topic", std::string("/ackermann/navigation/planner_readiness"));
+    options.append_parameter_override("obstacle_topic", std::string("/ackermann/local_grid/obstacle_cloud"));
+    options.append_parameter_override("gpu_ground_topic", std::string("/ackermann/local_grid/ground_cloud"));
+    options.append_parameter_override("odom_topic", std::string("/ackermann/localization/odometry"));
+    options.append_parameter_override("mapping_global_map_topic", std::string("/ackermann/pgo/global_map"));
+    options.append_parameter_override("mapping_ground_topic", std::string("/ackermann/pgo/ground_map"));
+    options.append_parameter_override("mapping_path_topic", std::string("/ackermann/pgo/map_path"));
+    options.append_parameter_override("mapping_odom_topic", std::string("/ackermann/pgo/map_odom"));
+    options.append_parameter_override("exploration_frontier_topic", std::string("/ackermann/uncovered_frontier_cloud"));
+    options.append_parameter_override("exploration_terrain_topic", std::string("/ackermann/terrain_map"));
+    options.append_parameter_override("exploration_grid_terrain_topic", std::string("/ackermann/grid_global_planner/terrain"));
+    options.append_parameter_override("exploration_obstacle_topic", std::string("/ackermann/local_grid/obstacle_cloud"));
+    options.append_parameter_override("exploration_gpu_ground_topic", std::string("/ackermann/local_grid/ground_cloud"));
+    options.append_parameter_override("exploration_local_path_topic", std::string("/ackermann/local_path"));
+    options.append_parameter_override("exploration_global_path_topic", std::string("/ackermann/global_path"));
+    options.append_parameter_override("exploration_waypoint_topic", std::string("/ackermann/way_point"));
+    options.append_parameter_override("exploration_finish_topic", std::string("/ackermann/exploration_finish"));
+    options.append_parameter_override("initialpose_topic", std::string("/ackermann/initialpose"));
+    options.append_parameter_override("goal_topic", std::string("/ackermann/goal_pose_3d"));
+    options.append_parameter_override("action_status_topic", std::string("/ackermann/p2p_move_base/_action/status"));
+    options.append_parameter_override("cancel_goal_service", std::string("/ackermann/p2p_move_base/_action/cancel_goal"));
+    options.append_parameter_override("perception_window_service", std::string("/ackermann/local_planner/get_parameters"));
+    options.append_parameter_override("path_topics", std::string("/ackermann/global_path"));
+    options.append_parameter_override("trajectory_topic", std::string("/ackermann/best_trajectory"));
+    options.append_parameter_override("probe_trajectory_topic", std::string("/ackermann/best_trajectory_probe"));
+    options.append_parameter_override("localization_launch_args", std::string("robot:=ackermann"));
+    options.append_parameter_override("navigation_launch_args", std::string("namespace:=ackermann"));
+    options.append_parameter_override("mapping_launch_args", std::string("robot:=ackermann use_rviz:=false"));
+    options.append_parameter_override("save_map_service", std::string("/ackermann/pgo/save_map_options"));
+    options.append_parameter_override("export_grid_map_topic", std::string("/ackermann/grid_global_planner/export_grid_map"));
+    options.append_parameter_override("exploration_launch_args", std::string("robot:=ackermann use_rviz:=false"));
+    options.append_parameter_override("chassis_launch_args", std::string("robot:=ackermann"));
     options.append_parameter_override("teleop_cmd_vel_topic", std::string("/ackermann/cmd_vel"));
     options.append_parameter_override("diagnostics_imu_topic", std::string("/ackermann/imu/data"));
     options.append_parameter_override("diagnostics_lidar_topic", std::string("/ackermann/lidar/points"));
@@ -594,9 +632,9 @@ public:
       declare_parameter<std::string>("managed_log_dir", ""));
     const auto save_map_service = declare_parameter<std::string>(
       "save_map_service", mapping_launch.package == "pgo" ?
-      "/pgo/save_map_options" : "/lio_sam/save_map_options");
+      "/diff_drive/pgo/save_map_options" : "/lio_sam/save_map_options");
     const auto export_grid_map_topic = declare_parameter<std::string>(
-      "export_grid_map_topic", "/grid_global_planner/export_grid_map");
+      "export_grid_map_topic", "/diff_drive/grid_global_planner/export_grid_map");
     CatalogConfig catalog_config;
     catalog_config.clock = []() {return wall_time();};
     catalog_config.recording_root = declare_parameter<std::string>("recording_root", "/");
@@ -626,7 +664,9 @@ public:
         }
       };
     if (!save_map_service.empty()) {
-      if (mapping_launch.package == "pgo" || save_map_service == "/pgo/save_map_options") {
+      if (mapping_launch.package == "pgo" ||
+        save_map_service.find("/pgo/save_map_options") != std::string::npos)
+      {
         configure_save_map_client<interface::srv::SaveMapOptions>(
           *this, catalog_config, save_map_service, mapping_supports_tiled_map_,
           export_grid_map_topic);
@@ -955,7 +995,7 @@ private:
           const auto action = request.body.value("action", std::string{});
           if (target == "mapping") {
             if ((action == "start" || action == "restart") && !robot.empty()) {
-              scene_.set_mapping_base_frame(robot + "/mapping_base_link");
+              scene_.set_mapping_base_frame(robot + "/base_link");
             }
             if (action == "start" || action == "restart" || action == "stop") {
               scene_.clear("mapping");
