@@ -24,6 +24,7 @@
 #include <dddmr_coop_msgs/srv/set_mission.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pcl/io/pcd_io.h>
@@ -180,6 +181,16 @@ struct Track
   Clock::time_point received{};
 };
 
+struct Waypoint
+{
+  bool valid = false;
+  double x = 0.0;
+  double y = 0.0;
+  double z = 0.0;
+  std::string frame_id;
+  Clock::time_point received{};
+};
+
 struct PlannerHeartbeat
 {
   Clock::time_point received{};
@@ -226,6 +237,7 @@ struct Vehicle
     path = {};
     trajectory = {};
     probe = {};
+    waypoint = {};
   }
 
   void clear_planner()
@@ -267,6 +279,7 @@ struct Vehicle
   Clock::time_point loc_stopped_at{};
   bool time_synced = false;
   Track path, mapping_path, trajectory, probe;
+  Waypoint waypoint;
   std::shared_ptr<const std::string> grid_terrain_wcb1;
   std::uint64_t grid_terrain_revision{0};
 };
@@ -318,6 +331,7 @@ public:
     mission_client_(node.create_client<MissionControl>("/coop/mission/control")),
     tasks_client_(node.create_client<SetMission>("/coop/mission/set_tasks")),
     append_tasks_client_(node.create_client<SetMission>("/coop/mission/append_tasks")),
+    sim_reset_client_(node.create_client<Trigger>("/sim/reset_world")),
     teleop_deadzone_(node.has_parameter("teleop_deadzone") ?
       std::clamp(node.get_parameter("teleop_deadzone").as_double(), 0.0, 0.99) : 0.08)
   {
@@ -624,6 +638,22 @@ public:
       prefix + "/pgo/map_path", rclcpp::QoS(5).reliable(),
       [this, &vehicle](const nav_msgs::msg::Path & msg) {
         save_mapping_track(vehicle.mapping_path, msg.header.frame_id, msg.poses);
+      }));
+    subscriptions.push_back(node_.create_subscription<geometry_msgs::msg::PointStamped>(
+      prefix + "/way_point", rclcpp::QoS(5).reliable(),
+      [this, &vehicle](const geometry_msgs::msg::PointStamped & msg) {
+        if (!std::isfinite(msg.point.x) || !std::isfinite(msg.point.y) ||
+          !std::isfinite(msg.point.z))
+        {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        vehicle.waypoint.valid = true;
+        vehicle.waypoint.x = msg.point.x;
+        vehicle.waypoint.y = msg.point.y;
+        vehicle.waypoint.z = msg.point.z;
+        vehicle.waypoint.frame_id = msg.header.frame_id;
+        vehicle.waypoint.received = Clock::now();
       }));
     subscriptions.push_back(node_.create_subscription<visualization_msgs::msg::MarkerArray>(
       prefix + "/grid_global_planner/terrain", rclcpp::QoS(1).reliable().transient_local(),
@@ -1081,6 +1111,19 @@ public:
       const bool traj_fresh = exploration_running &&
         vehicle.trajectory.received != Clock::time_point{} &&
         now - vehicle.trajectory.received <= 4s;
+      json waypoint_json = nullptr;
+      if (exploration_running && vehicle.waypoint.valid &&
+        now - vehicle.waypoint.received <= 15s)
+      {
+        const bool wp_fresh = now - vehicle.waypoint.received <= 5s;
+        waypoint_json = {
+          {"x", vehicle.waypoint.x},
+          {"y", vehicle.waypoint.y},
+          {"z", vehicle.waypoint.z},
+          {"frame_id", vehicle.waypoint.frame_id},
+          {"status", wp_fresh ? "fresh" : "stale"},
+        };
+      }
       mapping_vehicles[vehicle.name] = {
         {"agent_online", agent_online},
         {"mapping_running", mapping_running},
@@ -1090,6 +1133,7 @@ public:
         {"mapping_path", path_fresh ? vehicle.mapping_path.values : json::array()},
         {"exploration_path", nav_path_ready ? vehicle.path.values : json::array()},
         {"exploration_trajectory", traj_fresh ? vehicle.trajectory.values : json::array()},
+        {"waypoint", std::move(waypoint_json)},
       };
     }
     const bool coop_map_valid = coop_map_status_.is_object();
@@ -2012,9 +2056,31 @@ public:
       (label + " 已应用故障注入配置"), 200);
   }
 
+  HttpResponse sim_reset_request(const HttpRequest & request)
+  {
+    if (request.method != "POST") {
+      return reply(false, "method not allowed", 405);
+    }
+    if (!sim_reset_client_->service_is_ready()) {
+      return reply(false, "未检测到仿真重置服务 /sim/reset_world", 503);
+    }
+    auto req = std::make_shared<Trigger::Request>();
+    const auto res = call<Trigger>(sim_reset_client_, req, 8000ms);
+    if (!res) {
+      return reply(false, "调用 /sim/reset_world 超时或失败", 503);
+    }
+    if (!res->success) {
+      return reply(false, res->message.empty() ? "仿真端重置失败" : res->message, 409);
+    }
+    return reply(true, res->message.empty() ? "仿真端已重置" : ("仿真端已重置: " + res->message), 200);
+  }
+
   std::optional<HttpResponse> route(const HttpRequest & request, const MapSelection & map)
   {
     const auto & path = request.path;
+    if (path == "/api/sim/reset") {
+      return sim_reset_request(request);
+    }
     if (path == "/api/coop/fault_injector") {
       return fault_injector_request(request);
     }
@@ -2085,6 +2151,7 @@ public:
   rclcpp::Client<MissionControl>::SharedPtr mission_client_;
   rclcpp::Client<SetMission>::SharedPtr tasks_client_;
   rclcpp::Client<SetMission>::SharedPtr append_tasks_client_;
+  rclcpp::Client<Trigger>::SharedPtr sim_reset_client_;
   rclcpp::Subscription<MissionState>::SharedPtr mission_sub_;
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr coop_map_status_sub_;

@@ -2016,17 +2016,6 @@ function updateCoopFrontierMarkers() {
       );
       mesh.position.copy(rosToThree(item.pos[0], item.pos[1], item.pos[2]));
       mappingCoopFrontierGroup.add(mesh);
-    } else if (item.kind === "arrow" && Array.isArray(item.points) && item.points.length >= 2) {
-      const p0 = rosToThree(item.points[0][0], item.points[0][1], item.points[0][2]);
-      const p1 = rosToThree(item.points[1][0], item.points[1][1], item.points[1][2]);
-      const dir = new THREE.Vector3().subVectors(p1, p0);
-      const len = dir.length();
-      if (len > 0.05) {
-        const arrow = new THREE.ArrowHelper(
-          dir.normalize(), p0, len, c.getHex(), Math.min(0.65, len * 0.25), 0.32,
-        );
-        mappingCoopFrontierGroup.add(arrow);
-      }
     }
   }
 }
@@ -2257,7 +2246,7 @@ function updatePaths() {
       return p;
     });
     const pathCurve = new THREE.CatmullRomCurve3(points);
-    const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.16, 8, false);
+    const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.08, 8, false);
     const color = isProbe
       ? probeColor
       : isPredicted
@@ -2285,7 +2274,7 @@ function updateMappingPath() {
       drewDual = true;
       const threePts = pts.map((point) => pathPointToThree(point));
       const curve = new THREE.CatmullRomCurve3(threePts);
-      const geometry = new THREE.TubeGeometry(curve, Math.max(2, threePts.length * 2), 0.14, 8, false);
+      const geometry = new THREE.TubeGeometry(curve, Math.max(2, threePts.length * 2), 0.07, 8, false);
       const line = new THREE.Mesh(
         geometry,
         new THREE.MeshBasicMaterial({ color: dualColors[r], transparent: true, opacity: 0.92 }),
@@ -2297,7 +2286,7 @@ function updateMappingPath() {
   if (!drewDual && state.mappingPath && state.mappingPath.length >= 2) {
     const points = state.mappingPath.map((point) => pathPointToThree(point));
     const pathCurve = new THREE.CatmullRomCurve3(points);
-    const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.16, 8, false);
+    const geometry = new THREE.TubeGeometry(pathCurve, Math.max(2, points.length * 2), 0.08, 8, false);
     const line = new THREE.Mesh(
       geometry,
       new THREE.MeshBasicMaterial({ color: 0x32d74b, transparent: true, opacity: 0.9 }),
@@ -2364,11 +2353,11 @@ function updateMappingExplorationPaths() {
       const mv = state.mappingVehicles[r];
       if (!mv) continue;
       if (state.showExplorationPaths &&
-          addTube(mv.exploration_path, dualPathColors[r] || 0x38bdf8, 0.16, 0.03, `exploration_path_${r}`)) {
+          addTube(mv.exploration_path, dualPathColors[r] || 0x38bdf8, 0.08, 0.03, `exploration_path_${r}`)) {
         drewDualGlobalPath = true;
       }
       if (state.showExplorationTrajectory &&
-          addTube(mv.exploration_trajectory, dualTrajectoryColors[r] || trajectoryColor, 0.14, 0.06, `exploration_trajectory_${r}`)) {
+          addTube(mv.exploration_trajectory, dualTrajectoryColors[r] || trajectoryColor, 0.07, 0.06, `exploration_trajectory_${r}`)) {
         drewDualTrajectory = true;
       }
     }
@@ -2384,7 +2373,7 @@ function updateMappingExplorationPaths() {
     addTube(
       path,
       isTrajectory ? trajectoryColor : (pathColors[topic] || 0x38bdf8),
-      isTrajectory ? 0.14 : 0.16,
+      isTrajectory ? 0.07 : 0.08,
       isTrajectory ? 0.05 : 0,
       topic,
     );
@@ -2394,41 +2383,65 @@ function updateMappingExplorationPaths() {
 function updateExplorationWaypoint() {
   ensureMapRenderLoop();
   disposeGroupResources(mappingWaypointGroup);
-  const wp = state.explorationWaypoint;
-  if (!state.showExplorationWaypoint || !wp) return;
-  const x = Number(wp.x);
-  const y = Number(wp.y);
-  const z = Number.isFinite(Number(wp.z)) ? Number(wp.z) : 0;
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (!state.showExplorationWaypoint) return;
 
-  const anchor = rosToThree(x, y, z);
-  const color = wp.status === "stale" ? 0xff9f0a : 0xff2d55;
+  const addPin = (wp, color, opacityScale = 1.0) => {
+    if (!wp) return false;
+    const x = Number(wp.x);
+    const y = Number(wp.y);
+    const z = Number.isFinite(Number(wp.z)) ? Number(wp.z) : 0;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
 
-  const sphere = new THREE.Mesh(
-    new THREE.SphereGeometry(0.28, 18, 14),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }),
-  );
-  sphere.position.set(anchor.x, anchor.y + 0.55, anchor.z);
+    const anchor = rosToThree(x, y, z);
+    const sphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.28, 18, 14),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 * opacityScale }),
+    );
+    sphere.position.set(anchor.x, anchor.y + 0.55, anchor.z);
 
-  const stem = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.04, 0.04, 0.55, 10),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85 }),
-  );
-  stem.position.set(anchor.x, anchor.y + 0.275, anchor.z);
+    const stem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.04, 0.04, 0.55, 10),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85 * opacityScale }),
+    );
+    stem.position.set(anchor.x, anchor.y + 0.275, anchor.z);
 
-  const ring = new THREE.Mesh(
-    new THREE.RingGeometry(0.35, 0.5, 32),
-    new THREE.MeshBasicMaterial({
-      color,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.9,
-    }),
-  );
-  ring.rotation.x = Math.PI / 2;
-  ring.position.set(anchor.x, anchor.y + 0.04, anchor.z);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.35, 0.5, 32),
+      new THREE.MeshBasicMaterial({
+        color,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9 * opacityScale,
+      }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(anchor.x, anchor.y + 0.04, anchor.z);
 
-  mappingWaypointGroup.add(sphere, stem, ring);
+    mappingWaypointGroup.add(sphere, stem, ring);
+    return true;
+  };
+
+  let drewDual = false;
+  if (state.mappingVehicles && typeof state.mappingVehicles === "object") {
+    const dualPinColors = {
+      diff_drive: 0x38bdf8,
+      ackermann: 0xf97316,
+    };
+    for (const r of ["diff_drive", "ackermann"]) {
+      const wp = state.mappingVehicles[r]?.waypoint;
+      if (!wp) continue;
+      const stale = wp.status === "stale";
+      if (addPin(wp, dualPinColors[r] || 0xff2d55, stale ? 0.55 : 1.0)) {
+        drewDual = true;
+      }
+    }
+  }
+
+  if (!drewDual && state.explorationWaypoint) {
+    const wp = state.explorationWaypoint;
+    const color = wp.status === "stale" ? 0xff9f0a : 0xff2d55;
+    addPin(wp, color, 1.0);
+  }
 }
 
 async function pollState() {
@@ -4628,6 +4641,7 @@ function updateMappingStatus(data) {
   updateMappingVehicleMarker();
   updateMappingPath();
   updateMappingExplorationPaths();
+  updateExplorationWaypoint();
   updateCoopFrontierMarkers();
 
   const pill = document.getElementById("coopMappingStatusPill");
@@ -8221,8 +8235,53 @@ function attachEvents() {
   mapCanvas3d.addEventListener("pointerleave", endPointer);
 }
 
+function initSimResetButton() {
+  const btn = document.getElementById("simResetBtn");
+  if (!btn) return;
+  const defaultLabel = "↺ 重置仿真";
+  const defaultTitle = "调用 /sim/reset_world 重置仿真世界";
+  let resetLabelTimer = null;
+  let busy = false;
+  btn.addEventListener("click", async () => {
+    if (busy) return;
+    if (!window.confirm("确定要重置仿真世界（/sim/reset_world）吗？")) return;
+    busy = true;
+    if (resetLabelTimer) {
+      clearTimeout(resetLabelTimer);
+      resetLabelTimer = null;
+    }
+    btn.disabled = true;
+    btn.textContent = "重置中…";
+    try {
+      const data = await postJson("/api/sim/reset", {});
+      const msg = data.message || "仿真端已重置";
+      btn.textContent = "✓ 已重置";
+      btn.title = msg;
+      if (hud) hud.textContent = msg;
+      await Promise.all([pollState(), pollMappingState()]);
+      resetLabelTimer = setTimeout(() => {
+        btn.textContent = defaultLabel;
+        btn.title = defaultTitle;
+      }, 1800);
+    } catch (error) {
+      const msg = error?.message || "重置仿真失败";
+      btn.textContent = "✕ 失败";
+      btn.title = msg;
+      if (hud) hud.textContent = `重置仿真失败: ${msg}`;
+      resetLabelTimer = setTimeout(() => {
+        btn.textContent = defaultLabel;
+        btn.title = defaultTitle;
+      }, 2500);
+    } finally {
+      busy = false;
+      btn.disabled = false;
+    }
+  });
+}
+
 function start() {
   initThemeToggle();
+  initSimResetButton();
   attachEvents();
   document.addEventListener("visibilitychange", syncCloudStream);
   document.addEventListener("visibilitychange", () => {
